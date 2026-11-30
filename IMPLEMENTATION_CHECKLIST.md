@@ -5,15 +5,16 @@
 | Component | Current Status | Notes |
 | :--- | :--- | :--- |
 | Repository hygiene, `.gitignore`, Firestore rules, env templates | **2. Implemented** | Rules & templates present; Firebase deploy requires user project. |
-| Android API 36 Gradle & AGP `8.13.2` / Gradle `8.13` / Kotlin `2.4.21` | **4. Automated tests passed** | CI Run `46339441334` passed `testDebugUnitTest` & `assembleDebug` (`AirLink-debug-apk`, SHA-256 `55496d38818ff5b8d70659f1a231b88407b83688f816536fc7a438d373aab768`). |
-| Local Wi-Fi server (`LocalServerService`), QR, NSD, local screen mirror | **3. Compiled** | Compiled in `AirLink-debug-apk`; awaiting physical phone verification. |
-| Node.js WSS signaling, rate limits, TURN HMAC, revocation, billing hook | **4. Automated tests passed** | **7/7** `node --test` cases passed; pending cloud deploy. |
-| Firebase Auth, Firestore device registry, best-effort FCM wake | **3. Compiled** | Compiled cleanly without secrets (`google-services` conditional); requires user `google-services.json` + `remote.properties` for live test. |
-| WebRTC engine (`Auto P2P` & `Force TURN`), chunked SHA-256 files & cancel | **4. Automated tests passed** | `RemoteProtocolTest` passed in CI `testDebugUnitTest`; awaiting real-device P2P/TURN test. |
-| Consent-based WebRTC screen viewing (`RemoteScreenShareService`) | **3. Compiled** | Compiled in `AirLink-debug-apk`; awaiting real-device test. |
-| Authorized remote camera (`RemoteCameraService` + `Camera2` + torch) | **3. Compiled** | Compiled in `AirLink-debug-apk`; awaiting real-device test. |
-| Notification privacy controls & audit log (`NotificationPrivacyPrefs`, `AuditLogStore`) | **4. Automated tests passed** | `NotificationPrivacyFilterTest` passed in CI `testDebugUnitTest`; awaiting real-device test. |
-| Supported remote assistance (`assist_pointer` visual guidance) | **3. Compiled** | Compiled in `AirLink-debug-apk`; awaiting real-device test. |
-| Android 5-tab Material 3 UI (`Home`, `Connect`, `Files`, `Remote`, `Manage`) + Dark/Light | **3. Compiled** | Compiled in `AirLink-debug-apk`; awaiting real-device test. |
-| PC Browser Remote Controller (`remote-web/`) | **2. Implemented** | JS syntax valid; UI render checked on localhost; awaiting live backend + phone test. |
-| Release APK / Play `.aab` & real-device cross-network verification | **Pending (5–7)** | Install `AirLink-debug-apk` on real devices and deploy Firebase + Render + TURN. |
+| Android API 36 Gradle (`compileSdk 36` / `targetSdk 36`), AGP `8.13.2`, Kotlin `2.4.21`, Fragment `1.8.6` | **4. Automated tests passed** | CI Run `46345527708` passed `testSideloadDebugUnitTest`, `testPlayDebugUnitTest`, `lintVitalPlayRelease`, `minifyPlayReleaseWithR8`, and `bundlePlayRelease`. |
+| Play Protect split flavors (`sideload` vs `play`) + `aapt2` manifest audit | **4. Automated tests passed** | `sideload` excludes `NotificationSyncService`, SMS & Accessibility; `play` preserves full features + signed `.aab` support. |
+| Local Wi-Fi server (`LocalServerService`), QR, NSD, files/media/apps, local screen mirror | **5. Installed on device (prior build)** | Earlier APK verified on user's phone for background local Wi-Fi files, photos, videos, apps, keyboard, and screen mirror; latest camera/UI build awaits re-install. |
+| Local Camera & Mic streaming (`LocalCameraService`, `CameraStreamHub`, Rear/Front/Torch/PCM Mic/Snapshot) | **3. Compiled** | Compiled cleanly in Run `46345527708` across Kotlin, R8 & Lint; awaiting physical phone camera/mic verification. |
+| Phone-to-Phone Local Controller & Connection Code (`LocalPeerSessionManager`, `LocalConnectionCode`) | **4. Automated tests passed** | `LocalConnectionCodeTest` passed in CI; MJPEG/WAV streaming & NSD control compiled; awaiting 2-phone Wi-Fi test. |
+| AirDroid-style 4-Tab Mobile UI (`Connect`, `Tools`, `Files`, `Me`) + Unified `DeviceControllerWorkspace` | **3. Compiled** | Compiled in Run `46345527708`; awaiting physical phone verification. |
+| Node.js WSS signaling, rate limits, TURN HMAC, revocation, billing hook, `/api/public-config` | **4. Automated tests passed** | **7/7** `node --test` cases passed; pending cloud deploy. |
+| Firebase Auth (same-email auto-linking), Firestore device registry, best-effort FCM wake | **3. Compiled** | Compiled cleanly without secrets (`google-services` conditional); requires user `google-services.json` + `remote.properties`. |
+| WebRTC engine (`Auto P2P` & `Force TURN`, track renegotiation, audio playback, SHA-256 files) | **4. Automated tests passed** | `RemoteProtocolTest` passed in CI; mid-session track renegotiation & `AudioTrack` fix compiled; awaiting real-device P2P/TURN test. |
+| Consent-based Remote Screen & Camera (`RemoteScreenShareService`, `RemoteCameraService`, `Torch`) | **3. Compiled** | Compiled in Run `46345527708`; awaiting real-device test. |
+| Notification privacy controls & audit log (`NotificationPrivacyPrefs`, `AuditLogStore`) | **4. Automated tests passed** | `NotificationPrivacyFilterTest` passed in CI; preserved in `play`, disabled cleanly in `sideload`. |
+| PC Web Dashboards (`assets/web/` Local + `remote-web/` Remote with Camera, Mic & Snapshot) | **2. Implemented** | JS syntax checked cleanly; local camera tab added; awaiting live phone test. |
+| Release `.aab` signing & real-device cross-network verification | **Pending (5–7)** | Configure `keystore.properties` + Firebase + Render/TURN + install on real phones. |
