@@ -67,8 +67,39 @@ object AppUpdateManager {
 
             runCatching {
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("Update check failed (${resp.code})")
-                    JSONObject(resp.body?.string().orEmpty())
+                    if (resp.isSuccessful) {
+                        JSONObject(resp.body?.string().orEmpty())
+                    } else {
+                        // Fallback to github.com/releases/latest redirect (no 60/hr API rate limit)
+                        val webReq = Request.Builder()
+                            .url("https://github.com/Bhavish21733/airlink2.0/releases/latest")
+                            .header("User-Agent", "AirLink-Android/${BuildConfig.VERSION_NAME}")
+                            .build()
+                        client.newCall(webReq).execute().use { webResp ->
+                            val finalUrl = webResp.request.url.toString()
+                            val tag = finalUrl.substringAfterLast("/tag/", "")
+                            if (!webResp.isSuccessful || tag.isBlank()) {
+                                error("Update check failed (${resp.code})")
+                            }
+                            JSONObject().apply {
+                                put("tag_name", tag)
+                                put("name", "AirLink $tag")
+                                put("body", "Latest AirLink sideload release")
+                                put(
+                                    "assets",
+                                    org.json.JSONArray().put(
+                                        JSONObject().apply {
+                                            put("name", "AirLink-sideload-release.apk")
+                                            put(
+                                                "browser_download_url",
+                                                "https://github.com/Bhavish21733/airlink2.0/releases/download/$tag/AirLink-sideload-release.apk"
+                                            )
+                                        }
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
             }.onSuccess { json ->
                 val tag = json.optString("tag_name", "")
