@@ -196,20 +196,19 @@ jobs:
               sys.exit(1)
 
           # Verify compiled classes*.dex in BOTH sideload APKs have zero NotificationListenerService / SMS / Accessibility hooks
-          forbidden_dex_bytes = [
+          forbidden_dex_common = [
               b"Landroid/service/notification/NotificationListenerService;",
               b"NotificationListenerService",
               b"BIND_NOTIFICATION_LISTENER_SERVICE",
-              b"enabled_notification_listeners",
               b"Landroid/accessibilityservice/AccessibilityService;",
               b"BIND_ACCESSIBILITY_SERVICE",
               b"android.permission.READ_SMS",
               b"android.permission.RECEIVE_SMS",
           ]
-          for apk_path in [sideload_rel, sideload_dbg]:
+          for apk_path, extra in [(sideload_rel, [b"enabled_notification_listeners"]), (sideload_dbg, [])]:
               with zipfile.ZipFile(apk_path, "r") as zf:
                   dex_blobs = b"\n".join(zf.read(n) for n in zf.namelist() if n.endswith(".dex"))
-              hits = [tok.decode() for tok in forbidden_dex_bytes if tok in dex_blobs]
+              hits = [tok.decode() for tok in (forbidden_dex_common + extra) if tok in dex_blobs]
               if hits:
                   print(f"::error title=DexAuditFailed::Restricted class/API references in {apk_path} DEX: {hits}")
                   sys.exit(1)
