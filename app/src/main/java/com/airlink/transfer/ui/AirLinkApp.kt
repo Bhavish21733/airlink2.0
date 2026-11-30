@@ -2284,8 +2284,9 @@ private fun AccountAuthDialog(
                 onClick = {
                     scope.launch {
                         authRepo.signIn(email, password).onSuccess { uid ->
-                            ServerState.updateRemote { it.copy(isSignedIn = true, uid = uid, userEmail = authRepo.currentEmail().orEmpty(), errorMessage = "") }
-                            registryRepo.registerCurrentDevice(uiState.remote.role)
+                            val parentRole = com.airlink.transfer.remote.model.RemoteRole.CONTROLLER
+                            ServerState.updateRemote { it.copy(isSignedIn = true, uid = uid, userEmail = authRepo.currentEmail().orEmpty(), role = parentRole, errorMessage = "") }
+                            registryRepo.registerCurrentDevice(parentRole)
                             val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
                             ServerState.updateRemote { it.copy(devices = devs) }
                             runCatching {
@@ -2309,8 +2310,9 @@ private fun AccountAuthDialog(
                     onClick = {
                         scope.launch {
                             authRepo.signUp(email, password).onSuccess { uid ->
-                                ServerState.updateRemote { it.copy(isSignedIn = true, uid = uid, userEmail = authRepo.currentEmail().orEmpty(), errorMessage = "") }
-                                registryRepo.registerCurrentDevice(uiState.remote.role)
+                                val childRole = com.airlink.transfer.remote.model.RemoteRole.MANAGED
+                                ServerState.updateRemote { it.copy(isSignedIn = true, uid = uid, userEmail = authRepo.currentEmail().orEmpty(), role = childRole, errorMessage = "") }
+                                registryRepo.registerCurrentDevice(childRole)
                                 runCatching {
                                     ContextCompat.startForegroundService(
                                         context,

@@ -479,13 +479,18 @@ object LocalPeerSessionManager {
         if (!s.isConnected) return
         shouldStreamCamera = true
         cameraStreamJob?.cancel()
-        _state.update { it.copy(isCameraStreamViewing = true) }
+        _state.update { it.copy(isCameraStreamViewing = true, errorMessage = "") }
         cameraStreamJob = scope.launch {
             streamMjpegLoop(
                 url = "${s.baseUrl}/api/camera/stream?pin=${encodeParam(s.pin)}",
                 pin = s.pin,
                 shouldRetry = { shouldStreamCamera && _state.value.isConnected },
-                onFrame = { bmp -> _cameraBitmap.value = bmp },
+                onFrame = { bmp ->
+                    _cameraBitmap.value = bmp
+                    if (_state.value.errorMessage.isNotEmpty()) {
+                        _state.update { it.copy(errorMessage = "") }
+                    }
+                },
                 onError = { err -> _state.update { it.copy(errorMessage = err, isCameraStreamViewing = false) } }
             )
         }

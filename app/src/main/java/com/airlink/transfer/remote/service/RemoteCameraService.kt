@@ -60,7 +60,7 @@ class RemoteCameraService : Service() {
             }
         } catch (sec: SecurityException) {
             RemoteSessionService.reportCameraRejected(
-                "Android blocked camera start from background (while-in-use policy): ${sec.message}"
+                "Child phone needs 'Display over other apps' (My -> Permissions -> Background Camera/Mic) or AirLink open."
             )
             stopSelf()
             return START_NOT_STICKY
