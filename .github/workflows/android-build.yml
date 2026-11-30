@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -266,3 +269,14 @@ jobs:
         with:
           name: AirLink-manifest-audit
           path: manifest_audit/
+
+      - name: Publish Latest Sideload Release (For In-App Auto-Updater)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp app/build/outputs/apk/sideload/release/app-sideload-release.apk AirLink-sideload-release.apk
+          gh release create "build-${{ github.run_number }}" AirLink-sideload-release.apk \
+            --title "AirLink v1.0.${{ github.run_number }}" \
+            --notes "Latest AirLink sideload build from commit ${{ github.sha }}" \
+            --latest || true

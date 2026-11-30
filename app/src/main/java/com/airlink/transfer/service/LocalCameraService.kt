@@ -27,6 +27,8 @@ import android.media.AudioRecord
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -54,6 +56,8 @@ class LocalCameraService : Service() {
     private var imageReader: ImageReader? = null
 
     private var audioRecord: AudioRecord? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
     private var audioThread: Thread? = null
     private val audioRunning = AtomicBoolean(false)
 
@@ -199,7 +203,7 @@ class LocalCameraService : Service() {
                 front = currentFront,
                 audio = false,
                 torch = false,
-                error = "Android requires AirLink to be open in foreground to start camera/mic (${sec.message}).",
+                error = "Child phone needs 'Display over other apps' (Device -> Permissions) or AirLink open on screen.",
                 micOnly = false
             )
             false
@@ -379,8 +383,17 @@ class LocalCameraService : Service() {
             )
             return
         }
+        if (!desiredAudio && currentMicOnly) {
+            currentAudio = false
+            currentMicOnly = false
+            stopAudioCapture()
+            publishCameraState()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
         currentAudio = desiredAudio
-        if (ensureForegroundStarted(currentAudio)) {
+        if (ensureForegroundStarted(withAudio = currentAudio, withCamera = !currentMicOnly)) {
             if (currentAudio) {
                 startAudioCapture()
             } else {
@@ -402,19 +415,36 @@ class LocalCameraService : Service() {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
-        val recorder = runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                AUDIO_SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        }.getOrNull() ?: return
+        fun createRecorder(source: Int): AudioRecord? {
+            val rec = runCatching {
+                AudioRecord(
+                    source,
+                    AUDIO_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+            }.getOrNull() ?: return null
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { rec.release() }
+                return null
+            }
+            return rec
+        }
 
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            return
+        val recorder = createRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            ?: createRecorder(MediaRecorder.AudioSource.MIC)
+            ?: return
+
+        if (NoiseSuppressor.isAvailable()) {
+            noiseSuppressor = runCatching {
+                NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+            }.getOrNull()
+        }
+        if (AcousticEchoCanceler.isAvailable()) {
+            echoCanceler = runCatching {
+                AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+            }.getOrNull()
         }
 
         audioRecord = recorder
@@ -425,8 +455,9 @@ class LocalCameraService : Service() {
             val buf = ByteArray(1600)
             while (audioRunning.get()) {
                 val read = recorder.read(buf, 0, buf.size)
-                if (read > 0) {
-                    CameraStreamHub.publishAudio(buf, read)
+                val evenBytes = read and 1.inv()
+                if (evenBytes > 0) {
+                    CameraStreamHub.publishAudio(buf, evenBytes)
                 }
             }
         }.apply {
@@ -439,6 +470,10 @@ class LocalCameraService : Service() {
         audioRunning.set(false)
         runCatching { audioThread?.join(300) }
         audioThread = null
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null

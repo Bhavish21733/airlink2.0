@@ -137,6 +137,7 @@ import com.airlink.transfer.service.LocalCameraService
 import com.airlink.transfer.service.LocalServerService
 import com.airlink.transfer.service.NotificationSyncService
 import com.airlink.transfer.service.ScreenMirrorService
+import com.airlink.transfer.update.AppUpdateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -185,6 +186,7 @@ fun AirLinkApp(
     var showAdvancedModal by remember { mutableStateOf(false) }
     var showNotificationsModal by remember { mutableStateOf(false) }
     var showCloudSetupModal by remember { mutableStateOf(false) }
+    var showUpdateModal by remember { mutableStateOf(false) }
 
     val discoveryManager = remember { NearbyDiscoveryManager(context) }
     DisposableEffect(Unit) {
@@ -194,6 +196,7 @@ fun AirLinkApp(
 
     LaunchedEffect(Unit) {
         LocalPeerSessionManager.loadSavedDevices(context)
+        AppUpdateManager.checkForUpdates(silent = true)
         val configured = authRepo.isFirebaseConfigured()
         val signedIn = authRepo.isSignedIn()
         val devId = authRepo.getOrCreateDeviceId()
@@ -322,6 +325,9 @@ fun AirLinkApp(
             remotePrefs = remotePrefs,
             onDismiss = { showCloudSetupModal = false }
         )
+    }
+    if (showUpdateModal) {
+        UpdateAppDialog(onDismiss = { showUpdateModal = false })
     }
 
     val containerBg = if (isDarkMode) MaterialTheme.colorScheme.background else SoftBgLight
@@ -464,7 +470,11 @@ fun AirLinkApp(
                         onOpenQr = { showQrModal = true },
                         onOpenPermissions = { showPermissionsModal = true },
                         onOpenReliability = { showReliabilityModal = true },
-                        onOpenAdvanced = { showAdvancedModal = true }
+                        onOpenAdvanced = { showAdvancedModal = true },
+                        onOpenUpdate = {
+                            AppUpdateManager.checkForUpdates(silent = false)
+                            showUpdateModal = true
+                        }
                     )
                 }
             }
@@ -1494,10 +1504,12 @@ private fun MyProfileTab(
     onOpenQr: () -> Unit,
     onOpenPermissions: () -> Unit,
     onOpenReliability: () -> Unit,
-    onOpenAdvanced: () -> Unit
+    onOpenAdvanced: () -> Unit,
+    onOpenUpdate: () -> Unit
 ) {
     val context = LocalContext.current
     val uiState by ServerState.state.collectAsState()
+    val updateState by AppUpdateManager.state.collectAsState()
     val remote = uiState.remote
     var showAbout by remember { mutableStateOf(false) }
 
@@ -1620,6 +1632,13 @@ private fun MyProfileTab(
                     )
                     RowDivider()
                     MenuRowItem(Icons.Default.Email, "Advanced Server & Diagnostics", onClick = onOpenAdvanced)
+                    RowDivider()
+                    MenuRowItem(
+                        icon = Icons.Default.Refresh,
+                        title = "Check for Updates",
+                        trailingText = if (updateState.updateAvailable) "New!" else "V${BuildConfig.VERSION_NAME}",
+                        onClick = onOpenUpdate
+                    )
                     RowDivider()
                     MenuRowItem(Icons.Default.Info, "About AirLink", trailingText = "V${BuildConfig.VERSION_NAME}", onClick = { showAbout = true })
                 }
@@ -1999,6 +2018,51 @@ private fun ConnectByCodeDialog(
 }
 
 @Composable
+private fun UpdateAppDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val st by AppUpdateManager.state.collectAsState()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("AirLink App Updates") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Current version: V${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})", style = MaterialTheme.typography.bodySmall)
+                if (st.isChecking) {
+                    Text("Checking latest GitHub release...", style = MaterialTheme.typography.bodyMedium)
+                } else if (st.isDownloading) {
+                    Text("Downloading update: ${st.downloadProgress}%", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                } else if (st.updateAvailable) {
+                    Text("New version available: ${st.latestVersionName}", color = BrandBlue, fontWeight = FontWeight.Bold)
+                    if (st.releaseNotes.isNotBlank()) {
+                        Text(st.releaseNotes, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else if (st.statusMessage.isNotBlank()) {
+                    Text(st.statusMessage, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (st.errorMessage.isNotBlank()) {
+                    Text(st.errorMessage, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            if (st.updateAvailable && !st.isDownloading) {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                    onClick = { AppUpdateManager.downloadAndInstall(context) }
+                ) { Text("Download & Install") }
+            } else if (!st.isChecking && !st.isDownloading) {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                    onClick = { AppUpdateManager.checkForUpdates(silent = false) }
+                ) { Text("Check Again") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
+}
+
+@Composable
 private fun CloudSetupDialog(
     authRepo: FirebaseAuthRepository,
     remotePrefs: android.content.SharedPreferences,
@@ -2175,6 +2239,7 @@ private fun PermissionsDialog(
     val context = LocalContext.current
     val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    val hasOverlay = Settings.canDrawOverlays(context)
     val notifEnabled = NotificationSyncService.isEnabled(context)
 
     AlertDialog(
@@ -2184,6 +2249,11 @@ private fun PermissionsDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 PermissionCheckLine("Camera (Rear & Front)", hasCam, onRequestCameraMic)
                 PermissionCheckLine("Microphone (One-Way Audio)", hasMic, onRequestCameraMic)
+                PermissionCheckLine("Background Camera/Mic (Overlay)", hasOverlay) {
+                    context.startActivity(
+                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                    )
+                }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Photos & Media")
                     TextButton(onClick = onRequestMedia) { Text("Allow") }
@@ -2396,6 +2466,7 @@ private fun countMissingPermissions(context: Context): Int {
     var count = 0
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) count++
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) count++
+    if (!Settings.canDrawOverlays(context)) count++
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) count++
     } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {

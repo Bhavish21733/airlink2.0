@@ -309,6 +309,14 @@ object LocalPeerSessionManager {
         val s = _state.value
         if (!s.isConnected) return
         stopAudioPlayback()
+        _state.update {
+            it.copy(
+                isMicOnlyActive = false,
+                isAudioListening = false,
+                errorMessage = "",
+                statusMessage = "Stopping microphone..."
+            )
+        }
         scope.launch {
             val req = Request.Builder()
                 .url("${s.baseUrl}/api/audio/stop")
@@ -316,7 +324,8 @@ object LocalPeerSessionManager {
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
             runCatching { shortClient.newCall(req).execute().close() }
-            _state.update { it.copy(isMicOnlyActive = false, statusMessage = "One-way audio stopped") }
+            refreshStatusInternal(s.baseUrl, s.pin)
+            _state.update { it.copy(isMicOnlyActive = false, isAudioListening = false, statusMessage = "One-way audio stopped") }
         }
     }
 
@@ -343,6 +352,7 @@ object LocalPeerSessionManager {
                             isCameraActive = true,
                             isCameraFront = front,
                             isCameraAudioEnabled = includeAudio,
+                            errorMessage = "",
                             statusMessage = "Camera streaming live"
                         )
                     }
@@ -419,6 +429,10 @@ object LocalPeerSessionManager {
         val s = _state.value
         if (!s.isConnected) return
         val desired = !s.isCameraAudioEnabled
+        if (!desired) {
+            stopAudioPlayback()
+            _state.update { it.copy(isCameraAudioEnabled = false, isAudioListening = false, errorMessage = "") }
+        }
         scope.launch {
             val req = Request.Builder()
                 .url("${s.baseUrl}/api/camera/audio?enabled=$desired")
@@ -432,7 +446,11 @@ object LocalPeerSessionManager {
                     kotlinx.coroutines.delay(250L)
                     refreshStatusInternal(s.baseUrl, s.pin)
                     if (desired) startAudioPlayback() else stopAudioPlayback()
+                } else {
+                    _state.update { it.copy(errorMessage = res.optString("error", "Failed to toggle microphone")) }
                 }
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = err.message ?: "Failed to toggle microphone") }
             }
         }
     }
@@ -517,7 +535,7 @@ object LocalPeerSessionManager {
         val s = _state.value
         if (!s.isConnected) return
         audioStreamJob?.cancel()
-        _state.update { it.copy(isAudioListening = true) }
+        _state.update { it.copy(isAudioListening = true, errorMessage = "") }
         audioStreamJob = scope.launch {
             var track: AudioTrack? = null
             try {
@@ -552,16 +570,34 @@ object LocalPeerSessionManager {
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                                 .build()
                         )
-                        .setBufferSizeInBytes(minBuf * 2)
+                        .setBufferSizeInBytes(minBuf * 4)
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build()
 
                     track?.play()
                     val buf = ByteArray(1600)
+                    val alignedBuf = ByteArray(1602)
+                    var hasPendingByte = false
+                    var pendingByte: Byte = 0
                     while (isActive) {
                         val read = stream.read(buf)
                         if (read <= 0) break
-                        track?.write(buf, 0, read)
+                        var total = 0
+                        if (hasPendingByte) {
+                            alignedBuf[0] = pendingByte
+                            total = 1
+                            hasPendingByte = false
+                        }
+                        System.arraycopy(buf, 0, alignedBuf, total, read)
+                        total += read
+                        if ((total and 1) == 1) {
+                            pendingByte = alignedBuf[total - 1]
+                            hasPendingByte = true
+                            total -= 1
+                        }
+                        if (total > 0) {
+                            track?.write(alignedBuf, 0, total, AudioTrack.WRITE_BLOCKING)
+                        }
                     }
                 }
             } catch (_: Exception) {

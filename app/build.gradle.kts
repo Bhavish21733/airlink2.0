@@ -33,11 +33,12 @@ android {
     compileSdk = 36
 
     defaultConfig {
+        val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         applicationId = "com.airlink.transfer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = ciRunNumber
+        versionName = "1.0.$ciRunNumber"
 
         buildConfigField("String", "REMOTE_SIGNALING_WSS_URL", "\"${remoteProp("REMOTE_SIGNALING_WSS_URL")}\"")
         buildConfigField("String", "REMOTE_API_BASE_URL", "\"${remoteProp("REMOTE_API_BASE_URL")}\"")
