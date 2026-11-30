@@ -49,7 +49,10 @@ jobs:
           if mr.exists():
               err_lines.append("=== missing_rules.txt ===")
               err_lines.extend(mr.read_text(errors="replace").splitlines()[:40])
-          tail = "\n".join(err_lines[:60] if err_lines else lines[-50:])
+          for lint_txt in pathlib.Path("app/build/reports").glob("lint-results-*.txt"):
+              err_lines.append(f"=== {lint_txt.name} ===")
+              err_lines.extend(lint_txt.read_text(errors="replace").splitlines()[:50])
+          tail = "\n".join(err_lines[:80] if err_lines else lines[-50:])
           chunks = [tail[i:i+3500] for i in range(0, min(len(tail), 14000), 3500)]
           for idx, c in enumerate(chunks, 1):
               esc = c.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
