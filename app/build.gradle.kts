@@ -26,7 +26,11 @@ val keystoreProps = Properties().apply {
 }
 
 fun remoteProp(key: String): String =
-    (System.getenv(key)?.takeIf { it.isNotBlank() } ?: remoteProps.getProperty(key, "")).replace("\"", "\\\"")
+    (System.getenv(key)?.takeIf { it.isNotBlank() } ?: remoteProps.getProperty(key, ""))
+        .trim()
+        .replace("\r", "")
+        .replace("\n", "")
+        .replace("\"", "\\\"")
 
 android {
     namespace = "com.airlink.transfer"
