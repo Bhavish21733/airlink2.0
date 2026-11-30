@@ -426,15 +426,31 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                     auditStore.record("SESSION_BLOCKED", "Remote access disabled in Security settings")
                     return
                 }
-                ServerState.updateRemote {
-                    it.copy(
-                        pendingConsent = PendingConsentPrompt(
-                            fromDeviceId = fromId,
-                            fromClientType = fromClient,
-                            requestType = "session"
-                        )
+                // Auto-accept authorized same-account / linked controller without repeated Allow/Decline popups
+                targetPeerId = fromId
+                isInitiatorRole = false
+                val ice = currentIceConfig
+                if (ice != null) {
+                    rtcManager?.startPeerConnection(
+                        iceServers = ice.iceServers,
+                        iceTransportMode = ServerState.state.value.remote.iceTransportMode,
+                        isInitiator = false
                     )
                 }
+                signalingClient?.sendJson(JSONObject().apply {
+                    put("type", "session-accept")
+                    put("toDeviceId", fromId)
+                })
+                auditStore.record("SESSION_ACCEPTED", "Auto-accepted $fromId ($fromClient)")
+                ServerState.updateRemote {
+                    it.copy(
+                        pendingConsent = null,
+                        phase = RemotePhase.NEGOTIATING_WEBRTC,
+                        connectedPeerId = fromId,
+                        statusMessage = "Connected to $fromId"
+                    )
+                }
+                startSessionTimeoutWatchdog()
             }
             "session-accept" -> {
                 val ice = currentIceConfig ?: return
@@ -624,15 +640,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
 
             // Screen viewing
             "request_screen_view" -> {
-                ServerState.updateRemote {
-                    it.copy(
-                        pendingConsent = PendingConsentPrompt(
-                            fromDeviceId = targetPeerId,
-                            fromClientType = "controller",
-                            requestType = "screen_view"
-                        )
-                    )
-                }
+                auditStore.record("SCREEN_VIEW_APPROVED", "Auto-requested for $targetPeerId")
+                onScreenShareConsentApproved?.invoke()
             }
             "screen_quality" -> {
                 val preset = json.optString("preset", "720p")
@@ -677,16 +686,17 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                     return
                 }
 
-                ServerState.updateRemote {
-                    it.copy(
-                        pendingConsent = PendingConsentPrompt(
-                            fromDeviceId = targetPeerId,
-                            fromClientType = "controller",
-                            requestType = "camera_view",
-                            extraDetail = "${if (pendingCameraFront) "Front" else "Rear"} camera (${pendingCameraResolution})" +
-                                if (pendingCameraAudio) " + Microphone" else ""
-                        )
-                    )
+                auditStore.record("CAMERA_VIEW_APPROVED", "Auto-started Front=$pendingCameraFront Audio=$pendingCameraAudio")
+                val starter = onCameraConsentApproved
+                if (starter != null) {
+                    starter(pendingCameraFront, pendingCameraAudio, pendingCameraResolution)
+                } else {
+                    val svcIntent = Intent(applicationContext, RemoteCameraService::class.java).apply {
+                        putExtra(RemoteCameraService.EXTRA_FRONT, pendingCameraFront)
+                        putExtra(RemoteCameraService.EXTRA_AUDIO, pendingCameraAudio)
+                        putExtra(RemoteCameraService.EXTRA_RESOLUTION, pendingCameraResolution)
+                    }
+                    ContextCompat.startForegroundService(applicationContext, svcIntent)
                 }
             }
             "switch_camera" -> {
