@@ -55,6 +55,7 @@
   const screenStopBtn = document.getElementById("screen-stop-btn");
   const camSwitchBtn = document.getElementById("cam-switch-btn");
   const camTorchBtn = document.getElementById("cam-torch-btn");
+  const camSnapBtn = document.getElementById("cam-snap-btn");
   const camStopBtn = document.getElementById("cam-stop-btn");
   const progressWrap = document.getElementById("transfer-progress-wrap");
   const progressBar = document.getElementById("transfer-progress-bar");
@@ -66,6 +67,16 @@
 
   apiUrlInput.value = localStorage.getItem("airlink_api_url") || window.location.origin;
   fbKeyInput.value = localStorage.getItem("airlink_fb_key") || "";
+  if (!fbKeyInput.value && window.location.protocol.startsWith("http")) {
+    fetch(`${apiBase()}/api/public-config`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((cfg) => {
+        if (cfg && cfg.firebaseWebApiKey && !fbKeyInput.value) {
+          fbKeyInput.value = cfg.firebaseWebApiKey;
+        }
+      })
+      .catch(() => {});
+  }
 
   if (localStorage.getItem("airlink_theme") === "light") {
     document.body.classList.add("light-theme");
@@ -227,7 +238,7 @@
   }
 
   function renderPeers(peers) {
-    const managed = peers.filter((p) => p.role === "managed");
+    const managed = peers.filter((p) => p.clientType === "android" || p.role === "managed");
     if (!managed.length) {
       peersList.innerHTML = `<p class="muted">No real managed devices connected on signaling yet.</p>`;
       return;
@@ -307,6 +318,7 @@
         cameraVideo.srcObject = stream;
         camSwitchBtn.classList.remove("hidden");
         camTorchBtn.classList.remove("hidden");
+        camSnapBtn.classList.remove("hidden");
         camStopBtn.classList.remove("hidden");
       } else {
         remoteVideo.srcObject = stream;
@@ -421,6 +433,7 @@
           cameraVideo.srcObject = null;
           camSwitchBtn.classList.add("hidden");
           camTorchBtn.classList.add("hidden");
+          camSnapBtn.classList.add("hidden");
           camStopBtn.classList.add("hidden");
         }
         break;
@@ -612,6 +625,7 @@
     screenStopBtn.classList.add("hidden");
     camSwitchBtn.classList.add("hidden");
     camTorchBtn.classList.add("hidden");
+    camSnapBtn.classList.add("hidden");
     camStopBtn.classList.add("hidden");
   }
 
@@ -746,6 +760,17 @@
   };
   camSwitchBtn.onclick = () => sendControl({ op: "switch_camera" });
   camTorchBtn.onclick = () => sendControl({ op: "toggle_torch", enabled: !torchEnabled });
+  camSnapBtn.onclick = () => {
+    if (!cameraVideo.videoWidth || !cameraVideo.videoHeight) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = cameraVideo.videoWidth;
+    canvas.height = cameraVideo.videoHeight;
+    canvas.getContext("2d").drawImage(cameraVideo, 0, 0);
+    const a = document.createElement("a");
+    a.href = canvas.toDataURL("image/png");
+    a.download = `AirLink_Remote_Cam_${Date.now()}.png`;
+    a.click();
+  };
   camStopBtn.onclick = () => sendControl({ op: "stop_camera_view" });
   document.getElementById("cam-res").onchange = (e) => {
     sendControl({ op: "camera_quality", resolution: e.target.value });

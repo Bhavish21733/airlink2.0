@@ -27,16 +27,9 @@
 
     <!-- Setup & Firebase Auth -->
     <section id="auth-card" class="card">
-      <h3>Remote Controller Sign In</h3>
+      <h3>Sign in to AirLink Remote</h3>
+      <p class="muted">Use the same email and password you signed in with on your Android devices.</p>
       <div class="two-col">
-        <div>
-          <label class="field-label">Signaling HTTPS Base URL</label>
-          <input id="api-url" class="search-input" type="url" placeholder="https://your-signaling.onrender.com" />
-        </div>
-        <div>
-          <label class="field-label">Firebase Web API Key</label>
-          <input id="fb-key" class="search-input" type="text" placeholder="AIzaSy..." />
-        </div>
         <div>
           <label class="field-label">Email</label>
           <input id="auth-email" class="search-input" type="email" placeholder="you@example.com" />
@@ -46,6 +39,19 @@
           <input id="auth-pass" class="search-input" type="password" placeholder="••••••" />
         </div>
       </div>
+      <details class="top-gap">
+        <summary class="muted">Server &amp; Firebase Config (Advanced / Custom Backend)</summary>
+        <div class="two-col top-gap">
+          <div>
+            <label class="field-label">Signaling HTTPS Base URL</label>
+            <input id="api-url" class="search-input" type="url" placeholder="https://your-signaling.onrender.com" />
+          </div>
+          <div>
+            <label class="field-label">Firebase Web API Key</label>
+            <input id="fb-key" class="search-input" type="text" placeholder="AIzaSy..." />
+          </div>
+        </div>
+      </details>
       <div class="btn-group top-gap">
         <button id="signin-btn" class="btn-primary">Sign In &amp; Connect</button>
         <button id="signup-btn" class="btn-ghost">Create Account</button>
@@ -188,6 +194,7 @@
             <button id="cam-front-btn" class="btn-ghost">Request Front Camera</button>
             <button id="cam-switch-btn" class="btn-ghost hidden">Switch Front/Rear</button>
             <button id="cam-torch-btn" class="btn-ghost hidden">Toggle Torch</button>
+            <button id="cam-snap-btn" class="btn-ghost hidden">Save Snapshot</button>
             <button id="cam-stop-btn" class="btn-ghost btn-danger hidden">Stop Camera</button>
           </div>
           <div class="mirror-stage">

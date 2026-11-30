@@ -79,6 +79,11 @@ class AirLinkMessagingService : FirebaseMessagingService() {
             .setAutoCancel(true)
             .build()
 
-        manager.notify(2002, notification)
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            manager.notify(2002, notification)
+        }
     }
 }

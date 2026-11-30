@@ -570,7 +570,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             put("battery", battery)
             put("freeBytes", freeBytes)
         })
-        if (ServerState.state.value.remote.role == RemoteRole.CONTROLLER) {
+        if (isInitiatorRole || ServerState.state.value.remote.role == RemoteRole.CONTROLLER) {
             sendControlCommand("list_files", mapOf("category" to "airlink"))
         }
     }
@@ -786,7 +786,13 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
 
     override fun onRemoteVideoTrack(track: VideoTrack?) {
         remoteVideoTrackFlow.value = track
-        ServerState.updateRemote { it.copy(isRemoteScreenActive = track != null) }
+        if (track == null) {
+            ServerState.updateRemote { it.copy(isRemoteScreenActive = false, isRemoteCameraActive = false) }
+        } else {
+            ServerState.updateRemote {
+                if (it.isRemoteCameraActive) it else it.copy(isRemoteScreenActive = true)
+            }
+        }
     }
 
     override fun onScreenCaptureStopped() {
@@ -854,7 +860,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             .setContentIntent(openIntent)
             .setAutoCancel(true)
             .build()
-        manager.notify(3031, notification)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            manager.notify(3031, notification)
+        }
     }
 
     private fun buildStandbyNotification(subtitle: String): Notification {
@@ -891,7 +902,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
 
     private fun updateStandbyNotification(subtitle: String) {
         val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildStandbyNotification(subtitle))
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            manager.notify(NOTIFICATION_ID, buildStandbyNotification(subtitle))
+        }
     }
 
     companion object {

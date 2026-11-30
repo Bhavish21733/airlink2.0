@@ -139,11 +139,20 @@ class WebRtcPeerManager(
                 if (dc != null) attachDataChannel(dc)
             }
 
-            override fun onRenegotiationNeeded() {}
+            override fun onRenegotiationNeeded() {
+                val activePc = peerConnection ?: return
+                if (activePc.remoteDescription != null &&
+                    activePc.signalingState() == PeerConnection.SignalingState.STABLE
+                ) {
+                    createOffer(iceRestart = false)
+                }
+            }
 
             override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
-                val track = receiver?.track() as? VideoTrack
-                listener.onRemoteVideoTrack(track)
+                when (val track = receiver?.track()) {
+                    is VideoTrack -> listener.onRemoteVideoTrack(track)
+                    is AudioTrack -> track.setEnabled(true)
+                }
             }
         }) ?: run {
             listener.onError("Failed to create WebRTC PeerConnection.")

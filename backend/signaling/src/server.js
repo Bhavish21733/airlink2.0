@@ -74,6 +74,14 @@ export function createSignalingServer({
         return;
       }
 
+      if (req.method === "GET" && url.pathname === "/api/public-config") {
+        sendJson(res, 200, {
+          firebaseProjectId: config.firebaseProjectId || "",
+          firebaseWebApiKey: config.firebaseWebApiKey || ""
+        });
+        return;
+      }
+
       if (req.method === "GET" && remoteWebDir && REMOTE_STATIC_FILES.has(url.pathname)) {
         const asset = REMOTE_STATIC_FILES.get(url.pathname);
         const fullPath = path.join(remoteWebDir, asset.file);

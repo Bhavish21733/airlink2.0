@@ -18,6 +18,7 @@ export function loadConfig(env = process.env) {
     port,
     nodeEnv: env.NODE_ENV || "development",
     firebaseProjectId: (env.FIREBASE_PROJECT_ID || "").trim(),
+    firebaseWebApiKey: (env.FIREBASE_WEB_API_KEY || "").trim(),
     firebaseServiceAccountJson: (env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim(),
     stunUrls,
     turnUrls,

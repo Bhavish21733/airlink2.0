@@ -15,6 +15,22 @@
   const batteryPill = document.getElementById("battery-pill");
   const storagePill = document.getElementById("storage-pill");
   const mirrorPill = document.getElementById("mirror-pill");
+  const camPill = document.getElementById("cam-pill");
+
+  const camAudioToggle = document.getElementById("cam-audio-toggle");
+  const camRearBtn = document.getElementById("cam-rear-btn");
+  const camFrontBtn = document.getElementById("cam-front-btn");
+  const camSwitchBtn = document.getElementById("cam-switch-btn");
+  const camTorchBtn = document.getElementById("cam-torch-btn");
+  const camMicBtn = document.getElementById("cam-mic-btn");
+  const camSnapBtn = document.getElementById("cam-snap-btn");
+  const camFullscreenBtn = document.getElementById("cam-fullscreen-btn");
+  const camStopBtn = document.getElementById("cam-stop-btn");
+  const camHint = document.getElementById("cam-hint");
+  const camImg = document.getElementById("camera-img");
+  const camAudioEl = document.getElementById("camera-audio");
+  let notificationSyncSupported = true;
+  let currentCamState = { active: false, front: false, audioEnabled: false, torchOn: false };
 
   const dropZone = document.getElementById("drop-zone");
   const fileInput = document.getElementById("file-input");
@@ -78,7 +94,87 @@
     batteryPill.textContent = `Battery: ${data.batteryPercent}%`;
     storagePill.textContent = `Free: ${formatBytes(data.freeBytes)}`;
     mirrorPill.textContent = data.isScreenMirroring ? "Mirror: Live" : "Mirror: Off";
+    notificationSyncSupported = data.notificationSyncSupported !== false;
+    updateCameraUi({
+      active: Boolean(data.isCameraActive),
+      front: Boolean(data.isCameraFront),
+      audioEnabled: Boolean(data.isCameraAudioEnabled),
+      torchOn: Boolean(data.isTorchOn),
+      error: data.cameraError || ""
+    });
     proBadge.classList.toggle("hidden", !data.isPro);
+  }
+
+  function updateCameraUi(cam) {
+    currentCamState = cam;
+    camPill.textContent = cam.active ? `Camera: ${cam.front ? "Front" : "Rear"}` : "Camera: Off";
+    camRearBtn.classList.toggle("hidden", cam.active);
+    camFrontBtn.classList.toggle("hidden", cam.active);
+    camSwitchBtn.classList.toggle("hidden", !cam.active);
+    camTorchBtn.classList.toggle("hidden", !cam.active || cam.front);
+    camTorchBtn.textContent = cam.torchOn ? "Flash Off" : "Flashlight";
+    camMicBtn.classList.toggle("hidden", !cam.active);
+    camMicBtn.textContent = cam.audioEnabled ? "Mic: ON" : "Mic: OFF";
+    camSnapBtn.classList.toggle("hidden", !cam.active);
+    camFullscreenBtn.classList.toggle("hidden", !cam.active);
+    camStopBtn.classList.toggle("hidden", !cam.active);
+
+    if (cam.active) {
+      const targetSrc = `/api/camera/stream?pin=${encodeURIComponent(activePin)}`;
+      if (!camImg.dataset.streamActive) {
+        camImg.src = `${targetSrc}&t=${Date.now()}`;
+        camImg.dataset.streamActive = "1";
+      }
+      camImg.classList.remove("hidden");
+      if (cam.audioEnabled) {
+        if (!camAudioEl.dataset.streamActive) {
+          camAudioEl.src = `/api/audio/stream?pin=${encodeURIComponent(activePin)}&t=${Date.now()}`;
+          camAudioEl.dataset.streamActive = "1";
+          camAudioEl.play().catch(() => {});
+        }
+        camAudioEl.classList.remove("hidden");
+      } else {
+        camAudioEl.pause();
+        camAudioEl.removeAttribute("src");
+        delete camAudioEl.dataset.streamActive;
+        camAudioEl.classList.add("hidden");
+      }
+      camHint.textContent = `Streaming ${cam.front ? "Front" : "Rear"} Camera${cam.audioEnabled ? " + Microphone" : ""}...`;
+    } else {
+      camImg.removeAttribute("src");
+      delete camImg.dataset.streamActive;
+      camImg.classList.add("hidden");
+      camAudioEl.pause();
+      camAudioEl.removeAttribute("src");
+      delete camAudioEl.dataset.streamActive;
+      camAudioEl.classList.add("hidden");
+      camHint.textContent = cam.error || "Click Start Rear Camera or Start Front Camera. Keep AirLink open on the phone or grant Camera & Mic permissions.";
+    }
+  }
+
+  async function refreshCameraStatus(reconnectStream = false) {
+    const res = await apiFetch("/api/camera/status");
+    const cam = await res.json();
+    if (reconnectStream) {
+      delete camImg.dataset.streamActive;
+      delete camAudioEl.dataset.streamActive;
+    }
+    updateCameraUi(cam);
+  }
+
+  async function startCamera(front) {
+    camHint.textContent = `Starting ${front ? "Front" : "Rear"} Camera...`;
+    const res = await apiFetch("/api/camera/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ front, audio: camAudioToggle.checked })
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      camHint.textContent = data.error || "Could not start camera.";
+      return;
+    }
+    setTimeout(() => refreshCameraStatus(true), 450);
   }
 
   async function loadFiles() {
@@ -255,7 +351,9 @@
     const res = await apiFetch("/api/notifications");
     const items = await res.json();
     if (!items.length) {
-      notifList.innerHTML = `<p class="muted">No recent notifications.</p>`;
+      notifList.innerHTML = notificationSyncSupported
+        ? `<p class="muted">No recent notifications.</p>`
+        : `<p class="muted">Notification sync is unavailable on Sideload APKs (Play Protect restriction). Install the Play variant to mirror notifications.</p>`;
       return;
     }
     notifList.innerHTML = "";
@@ -311,6 +409,7 @@
         p.classList.toggle("active", p.id === `tab-${tab}`);
       });
       if (tab === "media") loadMedia(activeMediaType);
+      if (tab === "camera") refreshCameraStatus(false);
       if (tab === "apps" && !cachedApps.length) loadApps();
       if (tab === "sync") loadNotifications();
     });
@@ -387,6 +486,34 @@
   document.getElementById("mirror-connect-btn").addEventListener("click", connectMirrorStream);
   document.getElementById("mirror-fullscreen-btn").addEventListener("click", () => {
     if (mirrorImg.requestFullscreen) mirrorImg.requestFullscreen();
+  });
+
+  camRearBtn.addEventListener("click", () => startCamera(false));
+  camFrontBtn.addEventListener("click", () => startCamera(true));
+  camSwitchBtn.addEventListener("click", async () => {
+    await apiFetch("/api/camera/switch", { method: "POST" });
+    setTimeout(() => refreshCameraStatus(true), 400);
+  });
+  camTorchBtn.addEventListener("click", async () => {
+    await apiFetch(`/api/camera/torch?enabled=${!currentCamState.torchOn}`, { method: "POST" });
+    setTimeout(() => refreshCameraStatus(false), 200);
+  });
+  camMicBtn.addEventListener("click", async () => {
+    await apiFetch(`/api/camera/audio?enabled=${!currentCamState.audioEnabled}`, { method: "POST" });
+    setTimeout(() => refreshCameraStatus(false), 250);
+  });
+  camSnapBtn.addEventListener("click", () => {
+    const a = document.createElement("a");
+    a.href = `/api/camera/snapshot?pin=${encodeURIComponent(activePin)}&t=${Date.now()}`;
+    a.download = `AirLink_Camera_${Date.now()}.jpg`;
+    a.click();
+  });
+  camFullscreenBtn.addEventListener("click", () => {
+    if (camImg.requestFullscreen) camImg.requestFullscreen();
+  });
+  camStopBtn.addEventListener("click", async () => {
+    await apiFetch("/api/camera/stop", { method: "POST" });
+    await refreshCameraStatus(false);
   });
 
   if (activePin) {

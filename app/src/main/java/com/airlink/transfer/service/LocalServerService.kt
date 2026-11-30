@@ -1,5 +1,6 @@
 package com.airlink.transfer.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -15,11 +17,15 @@ import android.os.Environment
 import android.os.IBinder
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.airlink.transfer.BuildConfig
 import com.airlink.transfer.MainActivity
 import com.airlink.transfer.data.ClipboardHelper
 import com.airlink.transfer.data.MediaStorageHelper
 import com.airlink.transfer.model.ServerState
 import com.airlink.transfer.network.NearbyDiscoveryManager
+import com.airlink.transfer.remote.rtc.CameraTorchHelper
+import com.airlink.transfer.remote.service.RemoteSessionService
 import io.ktor.http.ContentDisposition
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -53,6 +59,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.random.Random
 
 class LocalServerService : Service() {
@@ -138,6 +146,13 @@ class LocalServerService : Service() {
                         put("totalBytes", stat.totalBytes)
                         put("isPro", ui.isPro)
                         put("isScreenMirroring", ui.isScreenMirroring)
+                        put("isCameraActive", ui.isCameraActive)
+                        put("isCameraFront", ui.isCameraFront)
+                        put("isCameraAudioEnabled", ui.isCameraAudioEnabled)
+                        put("isTorchOn", ui.isTorchOn)
+                        put("cameraError", ui.cameraError)
+                        put("notificationSyncSupported", BuildConfig.NOTIFICATION_SYNC_SUPPORTED)
+                        put("appInForeground", RemoteSessionService.isAppInForeground)
                         put("filesTransferredCount", ui.filesTransferredCount)
                         put("bytesTransferredTotal", ui.bytesTransferredTotal)
                     }
@@ -387,28 +402,268 @@ class LocalServerService : Service() {
                         )
                         return@get
                     }
+                    streamMjpeg(
+                        call = call,
+                        isActive = { ServerState.state.value.isScreenMirroring },
+                        latestFrame = { ScreenStreamHub.getLatestFrame() }
+                    )
+                }
 
-                    call.response.header(HttpHeaders.CacheControl, "no-store, no-cache, must-revalidate")
-                    val streamType = ContentType.parse("multipart/x-mixed-replace; boundary=frame")
-                    call.respondOutputStream(streamType) {
-                        var lastSeq = -1L
-                        while (coroutineContext.isActive && ServerState.state.value.isScreenMirroring) {
-                            val (seq, frame) = ScreenStreamHub.getLatestFrame()
-                            if (frame != null && seq != lastSeq) {
-                                lastSeq = seq
-                                val header = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.size}\r\n\r\n"
-                                write(header.toByteArray(Charsets.US_ASCII))
-                                write(frame)
-                                write("\r\n".toByteArray(Charsets.US_ASCII))
-                                flush()
-                            } else {
-                                delay(40L)
+                // Local Camera + Flashlight + Live Microphone Audio Controls & Streams
+                get("/api/camera/status") {
+                    if (!isAuthorized(call, pin)) return@get
+                    call.respondText(buildCameraStatusJson().toString(), ContentType.Application.Json)
+                }
+
+                post("/api/camera/start") {
+                    if (!isAuthorized(call, pin)) return@post
+                    val body = runCatching { call.receiveText() }.getOrDefault("")
+                    val front = parseBoolFlag(call, body, "front", false)
+                    val audio = parseBoolFlag(call, body, "audio", false)
+                    val torch = parseBoolFlag(call, body, "torch", false)
+                    val resJson = startOrControlCamera(
+                        action = LocalCameraService.ACTION_START,
+                        front = front,
+                        audio = audio,
+                        torch = torch
+                    )
+                    call.respondText(resJson.toString(), ContentType.Application.Json)
+                }
+
+                post("/api/camera/stop") {
+                    if (!isAuthorized(call, pin)) return@post
+                    stopService(Intent(this@LocalServerService, LocalCameraService::class.java))
+                    ServerState.setLocalCamera(false, false, false, false, "")
+                    call.respondText(
+                        JSONObject().put("ok", true).put("status", buildCameraStatusJson()).toString(),
+                        ContentType.Application.Json
+                    )
+                }
+
+                post("/api/camera/switch") {
+                    if (!isAuthorized(call, pin)) return@post
+                    val resJson = startOrControlCamera(action = LocalCameraService.ACTION_SWITCH)
+                    call.respondText(resJson.toString(), ContentType.Application.Json)
+                }
+
+                post("/api/camera/torch") {
+                    if (!isAuthorized(call, pin)) return@post
+                    val body = runCatching { call.receiveText() }.getOrDefault("")
+                    val desired = parseBoolFlag(
+                        call,
+                        body,
+                        "enabled",
+                        !ServerState.state.value.isTorchOn
+                    )
+                    val resJson = if (ServerState.state.value.isCameraActive) {
+                        startOrControlCamera(action = LocalCameraService.ACTION_TORCH, torch = desired)
+                    } else {
+                        val torchRes = CameraTorchHelper.setRearTorch(this@LocalServerService, desired)
+                        torchRes.fold(
+                            onSuccess = { enabled ->
+                                val s = ServerState.state.value
+                                ServerState.setLocalCamera(s.isCameraActive, s.isCameraFront, s.isCameraAudioEnabled, enabled, "")
+                                JSONObject().put("ok", true).put("status", buildCameraStatusJson())
+                            },
+                            onFailure = { err ->
+                                JSONObject().put("ok", false).put("error", err.message ?: "Torch failed").put("status", buildCameraStatusJson())
                             }
+                        )
+                    }
+                    call.respondText(resJson.toString(), ContentType.Application.Json)
+                }
+
+                post("/api/camera/audio") {
+                    if (!isAuthorized(call, pin)) return@post
+                    val body = runCatching { call.receiveText() }.getOrDefault("")
+                    val desired = parseBoolFlag(
+                        call,
+                        body,
+                        "enabled",
+                        !ServerState.state.value.isCameraAudioEnabled
+                    )
+                    val resJson = startOrControlCamera(
+                        action = LocalCameraService.ACTION_AUDIO,
+                        audio = desired
+                    )
+                    call.respondText(resJson.toString(), ContentType.Application.Json)
+                }
+
+                get("/api/camera/stream") {
+                    if (!isAuthorized(call, pin)) return@get
+                    if (!ServerState.state.value.isCameraActive) {
+                        call.respondText(
+                            "Camera stream is not active on device.",
+                            status = HttpStatusCode.ServiceUnavailable
+                        )
+                        return@get
+                    }
+                    streamMjpeg(
+                        call = call,
+                        isActive = { ServerState.state.value.isCameraActive },
+                        latestFrame = { CameraStreamHub.getLatestFrame() }
+                    )
+                }
+
+                get("/api/camera/snapshot") {
+                    if (!isAuthorized(call, pin)) return@get
+                    val (_, frame) = CameraStreamHub.getLatestFrame()
+                    if (frame == null) {
+                        call.respondText("No camera frame available yet.", status = HttpStatusCode.ServiceUnavailable)
+                        return@get
+                    }
+                    call.response.header(
+                        HttpHeaders.ContentDisposition,
+                        ContentDisposition.Attachment.withParameter(
+                            ContentDisposition.Parameters.FileName,
+                            "airlink-camera-${System.currentTimeMillis()}.jpg"
+                        ).toString()
+                    )
+                    call.respondBytes(frame, ContentType.Image.JPEG)
+                }
+
+                get("/api/audio/stream") {
+                    if (!isAuthorized(call, pin)) return@get
+                    if (!ServerState.state.value.isCameraActive || !ServerState.state.value.isCameraAudioEnabled) {
+                        call.respondText(
+                            "Microphone audio stream is not active.",
+                            status = HttpStatusCode.ServiceUnavailable
+                        )
+                        return@get
+                    }
+                    call.response.header(HttpHeaders.CacheControl, "no-store, no-cache, must-revalidate")
+                    val audioSub = CameraStreamHub.subscribeAudio()
+                    call.respondOutputStream(ContentType.parse("audio/wav")) {
+                        try {
+                            write(buildWavStreamHeader(LocalCameraService.AUDIO_SAMPLE_RATE, 1, 16))
+                            flush()
+                            while (coroutineContext.isActive &&
+                                ServerState.state.value.isCameraActive &&
+                                ServerState.state.value.isCameraAudioEnabled
+                            ) {
+                                val chunk = audioSub.tryReceive().getOrNull()
+                                if (chunk != null) {
+                                    write(chunk)
+                                    flush()
+                                } else {
+                                    delay(15L)
+                                }
+                            }
+                        } finally {
+                            CameraStreamHub.unsubscribeAudio(audioSub)
                         }
                     }
                 }
             }
         }.start(wait = false)
+    }
+
+    private suspend fun streamMjpeg(
+        call: ApplicationCall,
+        isActive: () -> Boolean,
+        latestFrame: () -> Pair<Long, ByteArray?>
+    ) {
+        call.response.header(HttpHeaders.CacheControl, "no-store, no-cache, must-revalidate")
+        val streamType = ContentType.parse("multipart/x-mixed-replace; boundary=frame")
+        call.respondOutputStream(streamType) {
+            var lastSeq = -1L
+            while (coroutineContext.isActive && isActive()) {
+                val (seq, frame) = latestFrame()
+                if (frame != null && seq != lastSeq) {
+                    lastSeq = seq
+                    val header = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.size}\r\n\r\n"
+                    write(header.toByteArray(Charsets.US_ASCII))
+                    write(frame)
+                    write("\r\n".toByteArray(Charsets.US_ASCII))
+                    flush()
+                } else {
+                    delay(40L)
+                }
+            }
+        }
+    }
+
+    private fun buildCameraStatusJson(): JSONObject {
+        val ui = ServerState.state.value
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        return JSONObject().apply {
+            put("active", ui.isCameraActive)
+            put("front", ui.isCameraFront)
+            put("audioEnabled", ui.isCameraAudioEnabled)
+            put("torchOn", ui.isTorchOn)
+            put("cameraPermissionGranted", hasCam)
+            put("micPermissionGranted", hasMic)
+            put("appInForeground", RemoteSessionService.isAppInForeground)
+            put("error", ui.cameraError)
+        }
+    }
+
+    private fun parseBoolFlag(call: ApplicationCall, body: String, key: String, default: Boolean): Boolean {
+        val q = call.request.queryParameters[key]
+        if (q != null) return q == "true" || q == "1"
+        if (body.isNotBlank()) {
+            val json = runCatching { JSONObject(body) }.getOrNull()
+            if (json != null && json.has(key)) return json.optBoolean(key, default)
+        }
+        return default
+    }
+
+    private fun startOrControlCamera(
+        action: String,
+        front: Boolean = false,
+        audio: Boolean = false,
+        torch: Boolean = false
+    ): JSONObject {
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasCam) {
+            val msg = "Camera permission is not granted on the phone yet. Open AirLink -> Me -> Permissions -> Grant Camera."
+            ServerState.setLocalCamera(false, front, false, false, msg)
+            return JSONObject().put("ok", false).put("needsPermission", true).put("error", msg)
+        }
+
+        val intent = Intent(this, LocalCameraService::class.java).apply {
+            this.action = action
+            putExtra(LocalCameraService.EXTRA_FRONT, front)
+            putExtra(LocalCameraService.EXTRA_AUDIO, audio)
+            putExtra(LocalCameraService.EXTRA_TORCH, torch)
+        }
+        return try {
+            ContextCompat.startForegroundService(this, intent)
+            JSONObject().put("ok", true).put("status", buildCameraStatusJson())
+        } catch (sec: SecurityException) {
+            val msg = "Open AirLink once on the phone screen (Android 11-16 while-in-use camera rule): ${sec.message}"
+            ServerState.setLocalCamera(false, front, false, false, msg)
+            JSONObject().put("ok", false).put("needsForeground", true).put("error", msg)
+        } catch (e: Exception) {
+            val msg = e.message ?: "Failed to control camera service."
+            JSONObject().put("ok", false).put("error", msg)
+        }
+    }
+
+    private fun buildWavStreamHeader(sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
+        val byteRate = sampleRate * channels * bitsPerSample / 8
+        val blockAlign = (channels * bitsPerSample / 8).toShort()
+        val dataSize = 0x7FFF0000
+        val riffSize = dataSize + 36
+        val buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("RIFF".toByteArray(Charsets.US_ASCII))
+        buf.putInt(riffSize)
+        buf.put("WAVE".toByteArray(Charsets.US_ASCII))
+        buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+        buf.putInt(16)
+        buf.putShort(1) // PCM
+        buf.putShort(channels.toShort())
+        buf.putInt(sampleRate)
+        buf.putInt(byteRate)
+        buf.putShort(blockAlign)
+        buf.putShort(bitsPerSample.toShort())
+        buf.put("data".toByteArray(Charsets.US_ASCII))
+        buf.putInt(dataSize)
+        return buf.array()
     }
 
     private suspend fun isAuthorized(call: ApplicationCall, expectedPin: String): Boolean {

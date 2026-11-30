@@ -1,13 +1,13 @@
 :root {
-  --bg: #0b1020;
-  --card: #131b31;
-  --border: #243052;
+  --bg: #0b1120;
+  --card: #111b2e;
+  --border: #1e2d4a;
   --text: #eef2ff;
   --muted: #94a3b8;
-  --accent: #38bdf8;
-  --accent-hover: #0ea5e9;
+  --accent: #00c896;
+  --accent-hover: #00a884;
   --danger: #f87171;
-  --success: #34d399;
+  --success: #10b981;
 }
 
 * { box-sizing: border-box; }

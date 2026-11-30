@@ -37,21 +37,43 @@ jobs:
         run: |
           set -o pipefail
           if ! gradle testSideloadDebugUnitTest testPlayDebugUnitTest assembleSideloadDebug assemblePlayDebug assemblePlayRelease bundlePlayRelease --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
+            gradle lintPlayRelease --no-daemon --console=plain > lint_play.log 2>&1 || true
             python3 - <<'PY'
+          import pathlib
+          def emit_ann(title, text):
+              msg = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print(f"::error title={title}::{msg}")
+
+          lint_chunks = []
+          for p in sorted(pathlib.Path("app/build").rglob("*lint*results*.txt")) + sorted(pathlib.Path("app/build").rglob("*lint-results*")):
+              if p.is_file():
+                  content = p.read_text(errors="replace").strip()
+                  if content:
+                      err_blocks = []
+                      clines = content.splitlines()
+                      for idx_c, cl in enumerate(clines):
+                          if "Error:" in cl or "Fatal:" in cl:
+                              err_blocks.extend(clines[max(0, idx_c-1):idx_c+4])
+                      head = err_blocks[:90] if err_blocks else clines[:90]
+                      lint_chunks.append(f"=== {p} ===\n" + "\n".join(head))
+          if not lint_chunks and pathlib.Path("lint_play.log").exists():
+              ll = pathlib.Path("lint_play.log").read_text(errors="replace").splitlines()
+              lint_chunks.append("=== lint_play.log ===\n" + "\n".join(ll[-80:]))
+          if lint_chunks:
+              combined = "\n".join(lint_chunks)
+              for idx in range(0, min(len(combined), 9000), 3000):
+                  emit_ann(f"LintReport{idx//3000 + 1}", combined[idx:idx+3000])
+
           with open("gradle_build.log", "r", encoding="utf-8", errors="replace") as f:
               lines = f.read().splitlines()
           err_lines = []
           for idx_l, l in enumerate(lines):
               if l.startswith(("e: ", "ERROR:", "FAILURE:", "* What went wrong:")) or "Missing class" in l:
                   err_lines.extend(lines[max(0, idx_l-2):idx_l+10])
-          import pathlib
           mr = pathlib.Path("app/build/outputs/mapping/playRelease/missing_rules.txt")
           if mr.exists():
               err_lines.append("=== missing_rules.txt ===")
               err_lines.extend(mr.read_text(errors="replace").splitlines()[:40])
-          for lint_txt in pathlib.Path("app/build/reports").glob("lint-results-*.txt"):
-              err_lines.append(f"=== {lint_txt.name} ===")
-              err_lines.extend(lint_txt.read_text(errors="replace").splitlines()[:50])
           tail = "\n".join(err_lines[:80] if err_lines else lines[-50:])
           chunks = [tail[i:i+3500] for i in range(0, min(len(tail), 14000), 3500)]
           for idx, c in enumerate(chunks, 1):

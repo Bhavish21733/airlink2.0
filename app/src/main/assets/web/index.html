@@ -29,12 +29,14 @@
         <span id="battery-pill" class="pill">Battery: --%</span>
         <span id="storage-pill" class="pill">Free: --</span>
         <span id="mirror-pill" class="pill">Mirror: Off</span>
+        <span id="cam-pill" class="pill">Camera: Off</span>
       </div>
     </header>
 
     <nav class="tab-bar">
       <button class="tab-btn active" data-tab="files">Files</button>
       <button class="tab-btn" data-tab="media">Photos &amp; Media</button>
+      <button class="tab-btn" data-tab="camera">Camera &amp; Mic</button>
       <button class="tab-btn" data-tab="mirror">Screen Mirror</button>
       <button class="tab-btn" data-tab="apps">Apps</button>
       <button class="tab-btn" data-tab="sync">Clipboard &amp; Alerts</button>
@@ -85,6 +87,33 @@
           </div>
           <div id="media-grid" class="media-grid">
             <p class="muted">Select a category to browse device media.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- CAMERA & MIC TAB -->
+      <section id="tab-camera" class="tab-panel">
+        <div class="card mirror-card">
+          <div class="card-header">
+            <h3>Live Phone Camera &amp; Microphone</h3>
+            <div class="btn-group">
+              <label class="muted"><input id="cam-audio-toggle" type="checkbox" checked /> Include Mic Audio</label>
+              <button id="cam-rear-btn" class="btn-primary">Start Rear Camera</button>
+              <button id="cam-front-btn" class="btn-ghost">Start Front Camera</button>
+              <button id="cam-switch-btn" class="btn-ghost hidden">Switch Front / Rear</button>
+              <button id="cam-torch-btn" class="btn-ghost hidden">Flashlight</button>
+              <button id="cam-mic-btn" class="btn-ghost hidden">Mic On/Off</button>
+              <button id="cam-snap-btn" class="btn-ghost hidden">Save Snapshot</button>
+              <button id="cam-fullscreen-btn" class="btn-ghost hidden">Fullscreen</button>
+              <button id="cam-stop-btn" class="btn-ghost btn-danger hidden">Stop Camera</button>
+            </div>
+          </div>
+          <p id="cam-hint" class="muted">
+            Click Start Rear Camera or Start Front Camera. Keep AirLink open on the phone or grant Camera &amp; Mic permissions in AirLink.
+          </p>
+          <audio id="camera-audio" class="hidden top-gap" controls autoplay></audio>
+          <div class="mirror-stage">
+            <img id="camera-img" class="mirror-img hidden" alt="Live Phone Camera" />
           </div>
         </div>
       </section>

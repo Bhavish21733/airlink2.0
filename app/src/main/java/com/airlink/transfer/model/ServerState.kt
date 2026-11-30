@@ -25,6 +25,11 @@ data class NearbyPeer(
 data class ServerUiState(
     val isRunning: Boolean = false,
     val isScreenMirroring: Boolean = false,
+    val isCameraActive: Boolean = false,
+    val isCameraFront: Boolean = false,
+    val isCameraAudioEnabled: Boolean = false,
+    val isTorchOn: Boolean = false,
+    val cameraError: String = "",
     val serverUrl: String = "",
     val pin: String = "",
     val isProPurchased: Boolean = false,
@@ -55,6 +60,24 @@ object ServerState {
 
     fun setScreenMirroring(active: Boolean) {
         _state.update { it.copy(isScreenMirroring = active) }
+    }
+
+    fun setLocalCamera(
+        active: Boolean,
+        front: Boolean,
+        audio: Boolean,
+        torch: Boolean,
+        error: String = ""
+    ) {
+        _state.update {
+            it.copy(
+                isCameraActive = active,
+                isCameraFront = front,
+                isCameraAudioEnabled = audio,
+                isTorchOn = torch,
+                cameraError = error
+            )
+        }
     }
 
     fun setPro(isPro: Boolean) {
