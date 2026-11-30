@@ -109,6 +109,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -217,6 +218,14 @@ fun AirLinkApp(
         if (signedIn) {
             val devices = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
             ServerState.updateRemote { it.copy(devices = devices) }
+            if (savedWss.isNotBlank()) {
+                runCatching {
+                    ContextCompat.startForegroundService(
+                        context,
+                        Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+                    )
+                }
+            }
         }
     }
 
@@ -280,6 +289,10 @@ fun AirLinkApp(
         ConnectByCodeDialog(
             registryRepo = registryRepo,
             onDismiss = { showConnectModal = false },
+            onOpenAccount = {
+                showConnectModal = false
+                showAccountModal = true
+            },
             onConnected = {
                 showConnectModal = false
                 showControllerOverlay = true
@@ -1942,21 +1955,82 @@ private fun HostCameraDialog(
 private fun ConnectByCodeDialog(
     registryRepo: DeviceRegistryRepository,
     onDismiss: () -> Unit,
+    onOpenAccount: () -> Unit,
     onConnected: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by ServerState.state.collectAsState()
+    val remote = uiState.remote
     var input by remember { mutableStateOf("") }
     var pinInput by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add Child Device") },
+        title = { Text("Connect Child Device") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (remote.isSignedIn) {
+                    if (remote.devices.isNotEmpty()) {
+                        Text("Your Cloud Devices (${remote.userEmail}):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        remote.devices.forEach { dev ->
+                            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(dev.deviceName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            if (dev.isOnline) "Cloud Online" else "Cloud Saved",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (dev.isOnline) BrandEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Button(
+                                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                                        onClick = {
+                                            if (!remote.isStandbyActive) {
+                                                ContextCompat.startForegroundService(
+                                                    context,
+                                                    Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+                                                )
+                                            }
+                                            RemoteSessionService.activeInstance?.initiateRemoteConnection(dev.deviceId)
+                                            onConnected()
+                                        }
+                                    ) { Text("Connect") }
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Signed in as ${remote.userEmail}. Sign in on your child phone with the same email, or tap Refresh.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
+                                    ServerState.updateRemote { it.copy(devices = devs) }
+                                    RemoteSessionService.activeInstance?.refreshOnlinePeers()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Refresh Cloud Devices") }
+                    }
+                    HorizontalDivider()
+                } else if (remote.isFirebaseConfigured) {
+                    Button(
+                        onClick = onOpenAccount,
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Sign In with Email (Remote)") }
+                    HorizontalDivider()
+                }
                 Text(
-                    "Enter the Connection Code (AL-...), 8-char Cloud Code, or IP:Port + PIN shown on the child phone.",
+                    "Or enter an 8-char Cloud Code / Wi-Fi Connection Code (AL-...):",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
@@ -2171,10 +2245,12 @@ private fun AccountAuthDialog(
     registryRepo: DeviceRegistryRepository,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by ServerState.state.collectAsState()
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2183,7 +2259,19 @@ private fun AccountAuthDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Sign in with the same email on both phones to link them under My Devices.", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password") },
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { showPassword = !showPassword }) {
+                            Text(if (showPassword) "Hide" else "Show")
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 if (uiState.remote.errorMessage.isNotBlank()) {
                     Text(uiState.remote.errorMessage, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
@@ -2200,6 +2288,12 @@ private fun AccountAuthDialog(
                             registryRepo.registerCurrentDevice(uiState.remote.role)
                             val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
                             ServerState.updateRemote { it.copy(devices = devs) }
+                            runCatching {
+                                ContextCompat.startForegroundService(
+                                    context,
+                                    Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+                                )
+                            }
                             onDismiss()
                         }.onFailure { err ->
                             ServerState.updateRemote { it.copy(errorMessage = err.message ?: "Sign in failed") }
@@ -2217,6 +2311,12 @@ private fun AccountAuthDialog(
                             authRepo.signUp(email, password).onSuccess { uid ->
                                 ServerState.updateRemote { it.copy(isSignedIn = true, uid = uid, userEmail = authRepo.currentEmail().orEmpty(), errorMessage = "") }
                                 registryRepo.registerCurrentDevice(uiState.remote.role)
+                                runCatching {
+                                    ContextCompat.startForegroundService(
+                                        context,
+                                        Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+                                    )
+                                }
                                 onDismiss()
                             }.onFailure { err ->
                                 ServerState.updateRemote { it.copy(errorMessage = err.message ?: "Sign up failed") }
