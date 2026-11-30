@@ -33,11 +33,29 @@ jobs:
           gradle-version: 8.13
 
       - name: Run Unit Tests & Build Debug APK
-        run: gradle testDebugUnitTest assembleDebug --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! gradle testDebugUnitTest assembleDebug --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
+            python3 - <<'PY'
+          with open("gradle_build.log", "r", encoding="utf-8", errors="replace") as f:
+              lines = f.read().splitlines()
+          err_lines = [l for l in lines if l.startswith(("e: ", "FAILURE:", "* What went wrong:", "* Try:", "> "))]
+          tail = "\n".join(err_lines[:40] if err_lines else lines[-50:])
+          chunks = [tail[i:i+3500] for i in range(0, min(len(tail), 14000), 3500)]
+          for idx, c in enumerate(chunks, 1):
+              esc = c.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print(f"::error title=GradleFailurePart{idx}::{esc}")
+          PY
+            exit 1
+          fi
 
       - name: Print APK SHA-256 Checksum
         shell: bash
-        run: sha256sum app/build/outputs/apk/debug/app-debug.apk
+        run: |
+          SHA=$(sha256sum app/build/outputs/apk/debug/app-debug.apk | awk '{print $1}')
+          echo "APK_SHA256=$SHA"
+          echo "::notice title=APK Built::path=app/build/outputs/apk/debug/app-debug.apk sha256=$SHA"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
