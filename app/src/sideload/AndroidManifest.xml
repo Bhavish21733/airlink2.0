@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!--
+        Sideload distribution variant:
+        Removes NotificationListenerService so internet-sideloaded installs (e.g. via WhatsApp/browser)
+        do not declare sensitive Notification Listener capabilities blocked by Play Protect Enhanced Fraud Protection.
+        Also ensures transitive dependencies never introduce SMS or Accessibility services.
+    -->
+    <uses-permission android:name="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_SMS" tools:node="remove" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" tools:node="remove" />
+    <uses-permission android:name="android.permission.BIND_ACCESSIBILITY_SERVICE" tools:node="remove" />
+
+    <application>
+        <service
+            android:name="com.airlink.transfer.service.NotificationSyncService"
+            tools:node="remove" />
+    </application>
+</manifest>

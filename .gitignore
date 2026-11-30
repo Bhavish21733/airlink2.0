@@ -4,6 +4,8 @@
 !.env.example
 remote.properties
 !remote.properties.example
+keystore.properties
+!keystore.properties.example
 google-services.json
 !google-services.json.example
 *serviceAccount*.json

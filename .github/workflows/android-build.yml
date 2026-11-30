@@ -1,4 +1,4 @@
-name: Build AirLink Android APK
+name: Build AirLink Android Variants & Audit Manifests
 
 on:
   push:
@@ -32,11 +32,11 @@ jobs:
         with:
           gradle-version: 8.13
 
-      - name: Run Unit Tests & Build Debug APK
+      - name: Run Unit Tests & Build Sideload + Play Variants
         shell: bash
         run: |
           set -o pipefail
-          if ! gradle testDebugUnitTest assembleDebug --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
+          if ! gradle testSideloadDebugUnitTest testPlayDebugUnitTest assembleSideloadDebug assemblePlayDebug assemblePlayRelease bundlePlayRelease --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
             python3 - <<'PY'
           with open("gradle_build.log", "r", encoding="utf-8", errors="replace") as f:
               lines = f.read().splitlines()
@@ -53,15 +53,100 @@ jobs:
             exit 1
           fi
 
-      - name: Print APK SHA-256 Checksum
+      - name: Audit Merged Manifests, Final APK Manifests & SHA-256
         shell: bash
         run: |
-          SHA=$(sha256sum app/build/outputs/apk/debug/app-debug.apk | awk '{print $1}')
-          echo "APK_SHA256=$SHA"
-          echo "::notice title=APK Built::path=app/build/outputs/apk/debug/app-debug.apk sha256=$SHA"
+          mkdir -p manifest_audit
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          SIDELOAD_APK="app/build/outputs/apk/sideload/debug/app-sideload-debug.apk"
+          PLAY_APK="app/build/outputs/apk/play/debug/app-play-debug.apk"
+          PLAY_RELEASE_AAB="app/build/outputs/bundle/playRelease/app-play-release.aab"
 
-      - name: Upload APK Artifact
+          cp app/build/intermediates/merged_manifests/sideloadDebug/processSideloadDebugManifest/AndroidManifest.xml manifest_audit/sideload_debug_merged_AndroidManifest.xml
+          cp app/build/intermediates/merged_manifests/playDebug/processPlayDebugManifest/AndroidManifest.xml manifest_audit/play_debug_merged_AndroidManifest.xml
+          cp app/build/intermediates/merged_manifests/playRelease/processPlayReleaseManifest/AndroidManifest.xml manifest_audit/play_release_merged_AndroidManifest.xml
+
+          "$AAPT2" dump permissions "$SIDELOAD_APK" > manifest_audit/sideload_apk_permissions.txt
+          "$AAPT2" dump xmltree "$SIDELOAD_APK" --file AndroidManifest.xml > manifest_audit/sideload_apk_manifest_tree.txt
+          "$AAPT2" dump permissions "$PLAY_APK" > manifest_audit/play_apk_permissions.txt
+          "$AAPT2" dump xmltree "$PLAY_APK" --file AndroidManifest.xml > manifest_audit/play_apk_manifest_tree.txt
+
+          python3 - <<'PY'
+          import hashlib, pathlib, sys
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          sideload_apk = "app/build/outputs/apk/sideload/debug/app-sideload-debug.apk"
+          play_apk = "app/build/outputs/apk/play/debug/app-play-debug.apk"
+          play_aab = "app/build/outputs/bundle/playRelease/app-play-release.aab"
+
+          sideload_tree = pathlib.Path("manifest_audit/sideload_apk_manifest_tree.txt").read_text()
+          sideload_perms = pathlib.Path("manifest_audit/sideload_apk_permissions.txt").read_text()
+          play_tree = pathlib.Path("manifest_audit/play_apk_manifest_tree.txt").read_text()
+          play_perms = pathlib.Path("manifest_audit/play_apk_permissions.txt").read_text()
+
+          forbidden_in_sideload = [
+              "NotificationSyncService",
+              "NotificationListenerService",
+              "BIND_NOTIFICATION_LISTENER_SERVICE",
+              "READ_SMS",
+              "RECEIVE_SMS",
+              "AccessibilityService",
+              "BIND_ACCESSIBILITY_SERVICE",
+          ]
+          found_bad = [tok for tok in forbidden_in_sideload if tok in sideload_tree or tok in sideload_perms]
+          if found_bad:
+              print(f"::error title=SideloadAuditFailed::Forbidden symbols found in sideload APK: {found_bad}")
+              sys.exit(1)
+
+          forbidden_always = ["READ_SMS", "RECEIVE_SMS", "AccessibilityService", "BIND_ACCESSIBILITY_SERVICE"]
+          bad_play = [tok for tok in forbidden_always if tok in play_tree or tok in play_perms]
+          if bad_play:
+              print(f"::error title=PlayAuditFailed::Unexpected restricted symbols in play APK: {bad_play}")
+              sys.exit(1)
+
+          if "NotificationSyncService" not in play_tree or "BIND_NOTIFICATION_LISTENER_SERVICE" not in play_tree:
+              print("::error title=PlayAuditFailed::NotificationSyncService missing from play APK")
+              sys.exit(1)
+
+          summary = "\n".join([
+              f"sideload_apk_sha256={sha256(sideload_apk)} size={pathlib.Path(sideload_apk).stat().st_size}",
+              f"play_apk_sha256={sha256(play_apk)} size={pathlib.Path(play_apk).stat().st_size}",
+              f"play_aab_sha256={sha256(play_aab)} size={pathlib.Path(play_aab).stat().st_size}",
+              "--- SIDELOAD APK PERMISSIONS ---",
+              sideload_perms.strip(),
+              "--- PLAY APK PERMISSIONS ---",
+              play_perms.strip(),
+          ])
+          esc = summary.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          print(f"::notice title=ManifestAndShaAudit::{esc}")
+          PY
+
+      - name: Upload Sideload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: AirLink-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: AirLink-sideload-debug-apk
+          path: app/build/outputs/apk/sideload/debug/app-sideload-debug.apk
+
+      - name: Upload Full Play Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirLink-play-debug-apk
+          path: app/build/outputs/apk/play/debug/app-play-debug.apk
+
+      - name: Upload Play Release AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirLink-play-release-aab
+          path: app/build/outputs/bundle/playRelease/app-play-release.aab
+
+      - name: Upload Manifest Audit Reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirLink-manifest-audit
+          path: manifest_audit/

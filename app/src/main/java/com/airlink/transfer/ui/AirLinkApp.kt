@@ -497,12 +497,18 @@ private fun ConnectAndNearbyScreen(
                 Text("Permissions Quick Setup", fontWeight = FontWeight.SemiBold)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!notifEnabled) {
+                if (NotificationSyncService.isSupported() && !notifEnabled) {
                     OutlinedButton(onClick = {
                         context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                     }) { Text("Notification Access") }
                 }
                 OutlinedButton(onClick = onRequestMediaPermissions) { Text("Media Access") }
+            }
+            if (!NotificationSyncService.isSupported()) {
+                Text(
+                    "Notification Sync is unavailable in the Sideload build (use Full Play or USB ADB build for Notification Sync).",
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         }
     }
@@ -698,14 +704,22 @@ private fun NotificationsPrivacySection() {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Notification Sync & Privacy", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(
-                if (listenerEnabled) "Listener Permission: Granted" else "Listener Permission: Disabled",
-                style = MaterialTheme.typography.bodySmall
-            )
-            if (!listenerEnabled) {
-                OutlinedButton(onClick = {
-                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                }) { Text("Enable Notification Access") }
+            if (!NotificationSyncService.isSupported()) {
+                Text(
+                    "Unavailable in Sideload Variant: NotificationListenerService is excluded from this sideload APK so internet-sideloaded installation (WhatsApp/browser) complies with Play Protect Enhanced Fraud Protection. Install the Full Play variant (via Play Internal Testing or USB ADB) to enable Notification Sync.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            } else {
+                Text(
+                    if (listenerEnabled) "Listener Permission: Granted" else "Listener Permission: Disabled",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (!listenerEnabled) {
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    }) { Text("Enable Notification Access") }
+                }
             }
 
             Row(
@@ -825,14 +839,23 @@ private fun SecurityAndPermissionsSection(
             }
 
             Text("Camera: ${if (camGranted) "Granted" else "Not granted"} · Mic: ${if (micGranted) "Granted" else "Not granted"}", style = MaterialTheme.typography.bodySmall)
-            Text("Notification Listener: ${if (notifGranted) "Granted" else "Not granted"}", style = MaterialTheme.typography.bodySmall)
+            Text(
+                "Notification Listener: " + when {
+                    !NotificationSyncService.isSupported() -> "Unavailable in Sideload variant"
+                    notifGranted -> "Granted"
+                    else -> "Not granted"
+                },
+                style = MaterialTheme.typography.bodySmall
+            )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onRequestCameraMicPermissions) { Text("Camera/Mic") }
                 OutlinedButton(onClick = onRequestMediaPermissions) { Text("Media") }
-                OutlinedButton(onClick = {
-                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                }) { Text("Alerts") }
+                if (NotificationSyncService.isSupported()) {
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    }) { Text("Alerts") }
+                }
             }
         }
     }

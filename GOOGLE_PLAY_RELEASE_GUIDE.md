@@ -29,3 +29,26 @@ AirLink uses only scoped, policy-compliant permissions (no `READ_SMS`, no `CALL_
 2. Never ship debug Pro overrides (`BuildConfig.DEBUG` automatically disables the debug test switch in release `.aab`).
 3. Configure Google Play Developer API service account credentials on your backend for `POST /api/billing/verify` before relying on server-enforced Pro relay quotas.
 4. Calculate relay bandwidth costs (`coturn` egress per GB) before advertising Pro bandwidth limits.
+
+---
+
+## 6. Signed AAB & Google Play Internal Testing Distribution (Full-Feature Variant)
+1. **Create an Upload Keystore (Once):**
+   ```powershell
+   keytool -genkeypair -v -keystore airlink-upload.jks -keyalg RSA -keysize 2048 -validity 10000 -alias airlink
+   ```
+2. **Configure Signing Locally (Gitignored):**
+   - Copy `keystore.properties.example` to `keystore.properties` and set `storeFile`, `storePassword`, `keyAlias`, `keyPassword`.
+   - Or set environment variables `AIRLINK_KEYSTORE_PATH`, `AIRLINK_KEYSTORE_PASSWORD`, `AIRLINK_KEY_ALIAS`, `AIRLINK_KEY_PASSWORD`.
+3. **Build Signed Release AAB (`play` flavor):**
+   ```bash
+   gradle bundlePlayRelease
+   ```
+   Output: `app/build/outputs/bundle/playRelease/app-play-release.aab`
+4. **Upload to Google Play Console -> Internal Testing:**
+   - Open [play.google.com/console](https://play.google.com/console) -> select **AirLink**.
+   - Go to **Testing -> Internal testing -> Create new release**.
+   - Upload the signed `app-play-release.aab`, enter release notes, and save/roll out to Internal Testing.
+   - Under **Testers**, create an email list containing your mobile Google account emails and copy the **Join on Android** opt-in link.
+   - Open that opt-in link on your test phones -> tap **Accept invite -> Download on Google Play**.
+   - Play Store distributes the full-feature `play` variant (including `NotificationSyncService`) with Play App Signing and zero sideloading warnings.

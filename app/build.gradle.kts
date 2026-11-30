@@ -18,6 +18,13 @@ val remoteProps = Properties().apply {
     }
 }
 
+val keystoreProps = Properties().apply {
+    val ksFile = rootProject.file("keystore.properties")
+    if (ksFile.exists()) {
+        ksFile.inputStream().use { load(it) }
+    }
+}
+
 fun remoteProp(key: String): String =
     remoteProps.getProperty(key, "").replace("\"", "\\\"")
 
@@ -41,10 +48,45 @@ android {
         }
     }
 
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("sideload") {
+            dimension = "distribution"
+            versionNameSuffix = "-sideload"
+            buildConfigField("boolean", "NOTIFICATION_SYNC_SUPPORTED", "false")
+            buildConfigField("String", "DISTRIBUTION_FLAVOR", "\"sideload\"")
+        }
+        create("play") {
+            dimension = "distribution"
+            buildConfigField("boolean", "NOTIFICATION_SYNC_SUPPORTED", "true")
+            buildConfigField("String", "DISTRIBUTION_FLAVOR", "\"play\"")
+        }
+    }
+
+    val ksPath = keystoreProps.getProperty("storeFile") ?: System.getenv("AIRLINK_KEYSTORE_PATH")
+    val ksPass = keystoreProps.getProperty("storePassword") ?: System.getenv("AIRLINK_KEYSTORE_PASSWORD")
+    val ksAlias = keystoreProps.getProperty("keyAlias") ?: System.getenv("AIRLINK_KEY_ALIAS")
+    val ksKeyPass = keystoreProps.getProperty("keyPassword") ?: System.getenv("AIRLINK_KEY_PASSWORD")
+
+    signingConfigs {
+        if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() && !ksAlias.isNullOrBlank() && !ksKeyPass.isNullOrBlank()) {
+            val resolvedFile = file(ksPath)
+            if (resolvedFile.exists()) {
+                create("release") {
+                    storeFile = resolvedFile
+                    storePassword = ksPass
+                    keyAlias = ksAlias
+                    keyPassword = ksKeyPass
+                }
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

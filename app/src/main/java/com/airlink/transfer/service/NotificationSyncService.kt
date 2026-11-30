@@ -6,6 +6,7 @@ import android.content.Context
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import com.airlink.transfer.BuildConfig
 import com.airlink.transfer.model.ServerState
 import com.airlink.transfer.model.SyncedNotification
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -44,7 +45,10 @@ class NotificationSyncService : NotificationListenerService() {
         private val _liveEvents = MutableSharedFlow<SyncedNotification>(extraBufferCapacity = 64)
         val liveEvents: SharedFlow<SyncedNotification> = _liveEvents.asSharedFlow()
 
+        fun isSupported(): Boolean = BuildConfig.NOTIFICATION_SYNC_SUPPORTED
+
         fun isEnabled(context: Context): Boolean {
+            if (!isSupported()) return false
             val flat = Settings.Secure.getString(
                 context.contentResolver,
                 "enabled_notification_listeners"
