@@ -13,6 +13,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.airlink.transfer.model.SyncedNotification
 import com.airlink.transfer.remote.model.RemoteFileSummary
+import com.airlink.transfer.service.LocalCameraService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
