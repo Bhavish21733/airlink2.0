@@ -15,13 +15,13 @@
 - [x] `POST /api/pairing/revoke` cancels grants, emits `session-revoked`, and blocks future relay
 - [x] `POST /api/billing/verify` enforces inputs and honestly reports `501` without Play service account credentials
 
-## 2. Build, Lint, Manifest Audit & Unit Tests (GitHub Actions Run 46345527708)
+## 2. Build, Lint, Manifest Audit, DEX Audit & Unit Tests (GitHub Actions Run 46403023080)
 - [x] `gradle testSideloadDebugUnitTest testPlayDebugUnitTest` passes (`NotificationPrivacyFilterTest`, `RemoteProtocolTest`, `LocalConnectionCodeTest`)
-- [x] `gradle assembleSideloadDebug assemblePlayDebug assemblePlayRelease bundlePlayRelease` passes R8 & `:app:lintVitalPlayRelease` (`compileSdk = 36`, `targetSdk = 36`)
-- [x] `aapt2` audit confirms `app-sideload-debug.apk` excludes `NotificationSyncService`, `BIND_NOTIFICATION_LISTENER_SERVICE`, `READ_SMS`, `RECEIVE_SMS`, `BIND_ACCESSIBILITY_SERVICE`
+- [x] `gradle assembleSideloadDebug assembleSideloadRelease assemblePlayDebug assemblePlayRelease bundlePlayRelease` passes R8, `apksigner verify`, `:app:lintVitalPlayRelease` & `:app:lintVitalSideloadRelease` (`compileSdk = 36`, `targetSdk = 36`)
+- [x] `aapt2` + DEX bytecode audits confirm `app-sideload-release.apk` (`com.airlink.transfer.sideload`) has zero `NotificationSyncService`, `NotificationListenerService`, `enabled_notification_listeners`, `BIND_NOTIFICATION_LISTENER_SERVICE`, `READ_SMS`, `RECEIVE_SMS`, or `AccessibilityService` hooks
 - [x] `aapt2` audit confirms `app-play-debug.apk` preserves full feature set including `NotificationSyncService`
 - [ ] Sign `app-play-release.aab` with your upload keystore (`GOOGLE_PLAY_RELEASE_GUIDE.md`) and upload to Play Console Internal Testing
-- [ ] Test installing `app-sideload-debug.apk` via WhatsApp/browser on a physical device with Play Protect enabled
+- [ ] Test installing `app-sideload-release.apk` (`AirLink Sideload`) via WhatsApp/browser on a physical device with Play Protect enabled
 
 ## 3. Local Wi-Fi Regression Tests (Real Phone + PC / Second Phone)
 - [x] Local Ktor `:8080` server, background persistence, photos/videos/media, apps, clipboard & local screen mirror (verified on earlier build by user)
