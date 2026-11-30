@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: airlink-signaling
+    runtime: node
+    plan: free
+    buildCommand: cd backend/signaling && npm ci --omit=dev
+    startCommand: cd backend/signaling && npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: FIREBASE_WEB_API_KEY
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: STUN_URLS
+        value: stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_SHARED_SECRET
+        sync: false
+      - key: ALLOWED_ORIGINS
+        value: "*"

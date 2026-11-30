@@ -5,6 +5,7 @@ This guide covers deploying the remote control plane for **AirLink** without com
 > **Important Free-Tier Expectations:**
 > - **Firebase Spark**, **Render Free**, and **Oracle Cloud Always Free** are suitable for development, testing, and early rollout—they do **not** guarantee 100% uptime or unlimited bandwidth.
 > - Keep signaling (`REMOTE_SIGNALING_WSS_URL`) and TURN (`TURN_URLS`) environment-driven so you can swap hosting providers anytime with zero app rewrite.
+> - **Quickest 1-Click Deploy:** This repo includes [`render.yaml`](render.yaml) at the root — in Render choose **New + -> Blueprint** and select `https://github.com/Bhavish21733/airlink2.0` to deploy the signaling server automatically, then paste your Render URL + Firebase Spark keys into the app under **Connect -> Setup Cloud** (no APK rebuild required).
 
 ---
 

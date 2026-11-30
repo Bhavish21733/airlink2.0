@@ -44,6 +44,12 @@ data class LocalRemoteAppInfo(
     val sizeBytes: Long
 )
 
+data class SavedLocalDevice(
+    val deviceName: String,
+    val baseUrl: String,
+    val pin: String
+)
+
 data class LocalPeerSessionState(
     val isConnected: Boolean = false,
     val connectionHealthy: Boolean = false,
@@ -98,6 +104,9 @@ object LocalPeerSessionManager {
     private val _screenBitmap = MutableStateFlow<Bitmap?>(null)
     val screenBitmap: StateFlow<Bitmap?> = _screenBitmap.asStateFlow()
 
+    private val _savedDevices = MutableStateFlow<List<SavedLocalDevice>>(emptyList())
+    val savedDevices: StateFlow<List<SavedLocalDevice>> = _savedDevices.asStateFlow()
+
     private var cameraStreamJob: Job? = null
     private var screenStreamJob: Job? = null
     private var audioStreamJob: Job? = null
@@ -109,7 +118,57 @@ object LocalPeerSessionManager {
     @Volatile
     private var shouldStreamScreen: Boolean = false
 
-    fun connect(baseUrl: String, pin: String) {
+    fun loadSavedDevices(context: Context) {
+        val prefs = context.getSharedPreferences("airlink_saved_local_devices", Context.MODE_PRIVATE)
+        val raw = prefs.getString("devices_json", "[]").orEmpty()
+        val list = runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(
+                        SavedLocalDevice(
+                            deviceName = o.optString("deviceName", "Android Device"),
+                            baseUrl = o.optString("baseUrl", ""),
+                            pin = o.optString("pin", "")
+                        )
+                    )
+                }
+            }.filter { it.baseUrl.isNotBlank() && it.pin.isNotBlank() }
+        }.getOrDefault(emptyList())
+        _savedDevices.value = list
+    }
+
+    private fun saveDeviceToPrefs(context: Context, item: SavedLocalDevice) {
+        val updated = (listOf(item) + _savedDevices.value.filterNot { it.baseUrl == item.baseUrl }).take(10)
+        _savedDevices.value = updated
+        persistSavedDevices(context, updated)
+    }
+
+    fun removeSavedDevice(context: Context, baseUrl: String) {
+        val updated = _savedDevices.value.filterNot { it.baseUrl == baseUrl }
+        _savedDevices.value = updated
+        persistSavedDevices(context, updated)
+    }
+
+    private fun persistSavedDevices(context: Context, list: List<SavedLocalDevice>) {
+        val arr = JSONArray()
+        list.forEach { d ->
+            arr.put(
+                JSONObject().apply {
+                    put("deviceName", d.deviceName)
+                    put("baseUrl", d.baseUrl)
+                    put("pin", d.pin)
+                }
+            )
+        }
+        context.getSharedPreferences("airlink_saved_local_devices", Context.MODE_PRIVATE)
+            .edit()
+            .putString("devices_json", arr.toString())
+            .apply()
+    }
+
+    fun connect(baseUrl: String, pin: String, context: Context? = null) {
         val cleanBase = normalizeBaseUrl(baseUrl)
         val cleanPin = pin.trim()
         if (cleanBase.isBlank() || cleanPin.isBlank()) {
@@ -126,13 +185,17 @@ object LocalPeerSessionManager {
                     JSONObject(resp.body?.string().orEmpty())
                 }
             }.onSuccess { status ->
+                val modelName = status.optString("model", "Android Device")
+                if (context != null) {
+                    saveDeviceToPrefs(context, SavedLocalDevice(modelName, cleanBase, cleanPin))
+                }
                 _state.update {
                     LocalPeerSessionState(
                         isConnected = true,
                         connectionHealthy = true,
                         baseUrl = cleanBase,
                         pin = cleanPin,
-                        deviceName = status.optString("model", "Android Device"),
+                        deviceName = modelName,
                         androidVersion = status.optString("androidVersion", ""),
                         batteryPercent = status.optInt("batteryPercent", 0),
                         freeBytes = status.optLong("freeBytes", 0L),

@@ -109,6 +109,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -183,6 +184,7 @@ fun AirLinkApp(
     var showProModal by remember { mutableStateOf(false) }
     var showAdvancedModal by remember { mutableStateOf(false) }
     var showNotificationsModal by remember { mutableStateOf(false) }
+    var showCloudSetupModal by remember { mutableStateOf(false) }
 
     val discoveryManager = remember { NearbyDiscoveryManager(context) }
     DisposableEffect(Unit) {
@@ -191,6 +193,7 @@ fun AirLinkApp(
     }
 
     LaunchedEffect(Unit) {
+        LocalPeerSessionManager.loadSavedDevices(context)
         val configured = authRepo.isFirebaseConfigured()
         val signedIn = authRepo.isSignedIn()
         val devId = authRepo.getOrCreateDeviceId()
@@ -311,6 +314,13 @@ fun AirLinkApp(
         NotificationsViewerDialog(
             isConnectedRemote = localPeer.isConnected || isRemoteConnected,
             onDismiss = { showNotificationsModal = false }
+        )
+    }
+    if (showCloudSetupModal) {
+        CloudSetupDialog(
+            authRepo = authRepo,
+            remotePrefs = remotePrefs,
+            onDismiss = { showCloudSetupModal = false }
         )
     }
 
@@ -434,6 +444,7 @@ fun AirLinkApp(
                         discoveryManager = discoveryManager,
                         registryRepo = registryRepo,
                         onOpenAccount = { showAccountModal = true },
+                        onOpenCloudSetup = { showCloudSetupModal = true },
                         onOpenConnectCode = { showConnectModal = true },
                         onOpenQr = { showQrModal = true },
                         onOpenReliability = { showReliabilityModal = true },
@@ -974,6 +985,7 @@ private fun ConnectDevicesTab(
     discoveryManager: NearbyDiscoveryManager,
     registryRepo: DeviceRegistryRepository,
     onOpenAccount: () -> Unit,
+    onOpenCloudSetup: () -> Unit,
     onOpenConnectCode: () -> Unit,
     onOpenQr: () -> Unit,
     onOpenReliability: () -> Unit,
@@ -982,6 +994,8 @@ private fun ConnectDevicesTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by ServerState.state.collectAsState()
+    val localPeer by LocalPeerSessionManager.state.collectAsState()
+    val savedDevices by LocalPeerSessionManager.savedDevices.collectAsState()
     val remote = uiState.remote
     var selectedNearbyForPin by remember { mutableStateOf<NearbyPeer?>(null) }
     var pinInput by remember { mutableStateOf("") }
@@ -1011,7 +1025,7 @@ private fun ConnectDevicesTab(
                     enabled = pinInput.length >= 4,
                     colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
                     onClick = {
-                        LocalPeerSessionManager.connect(peer.baseUrl, pinInput)
+                        LocalPeerSessionManager.connect(peer.baseUrl, pinInput, context)
                         selectedNearbyForPin = null
                         pinInput = ""
                         onOpenController(0)
@@ -1043,17 +1057,38 @@ private fun ConnectDevicesTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text("Connect Devices", color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                        Text("Same email or Connection Code linking", color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodySmall)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Connect Devices",
+                            color = Color.White,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "Same email or Connection Code linking",
+                            color = Color.White.copy(alpha = 0.85f),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                    Button(
+                    Spacer(Modifier.width(12.dp))
+                    Surface(
                         onClick = onOpenConnectCode,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = BrandBlue)
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color.White,
+                        shadowElevation = 2.dp
                     ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.size(4.dp))
-                        Text("Enter Code")
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add Device", color = BrandBlue, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        }
                     }
                 }
             }
@@ -1095,10 +1130,18 @@ private fun ConnectDevicesTab(
                                     }
                                 )
                             } else if (remote.isFirebaseConfigured) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = onOpenCloudSetup) { Text("Cloud") }
+                                    Button(
+                                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                                        onClick = onOpenAccount
+                                    ) { Text("Sign In", maxLines = 1, softWrap = false) }
+                                }
+                            } else {
                                 Button(
                                     colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                                    onClick = onOpenAccount
-                                ) { Text("Sign In") }
+                                    onClick = onOpenCloudSetup
+                                ) { Text("Setup Cloud", maxLines = 1, softWrap = false) }
                             }
                         }
                     }
@@ -1193,6 +1236,43 @@ private fun ConnectDevicesTab(
                             }) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
                         }
 
+                        savedDevices.forEach { saved ->
+                            val isActive = localPeer.isConnected && localPeer.baseUrl == saved.baseUrl
+                            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(saved.deviceName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            if (isActive) "Connected · ${saved.baseUrl}" else "Saved Device · ${saved.baseUrl}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (isActive) BrandEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        IconButton(onClick = { LocalPeerSessionManager.removeSavedDevice(context, saved.baseUrl) }) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Remove", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        Button(
+                                            colors = ButtonDefaults.buttonColors(containerColor = if (isActive) BrandEmerald else BrandBlue),
+                                            onClick = {
+                                                if (!isActive) {
+                                                    LocalPeerSessionManager.connect(saved.baseUrl, saved.pin, context)
+                                                }
+                                                onOpenController(0)
+                                            }
+                                        ) { Text(if (isActive) "Open" else "Connect", maxLines = 1, softWrap = false) }
+                                    }
+                                }
+                            }
+                        }
+
                         uiState.discoveredPeers.forEach { peer ->
                             Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
                                 Row(
@@ -1201,13 +1281,14 @@ private fun ConnectDevicesTab(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(peer.serviceName, fontWeight = FontWeight.SemiBold)
-                                        Text("Wi-Fi Nearby · ${peer.host}:${peer.port}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(peer.serviceName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("Wi-Fi Nearby · ${peer.host}:${peer.port}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
+                                    Spacer(Modifier.width(8.dp))
                                     Button(
                                         colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
                                         onClick = { selectedNearbyForPin = peer }
-                                    ) { Text("Connect") }
+                                    ) { Text("Connect", maxLines = 1, softWrap = false) }
                                 }
                             }
                         }
@@ -1241,9 +1322,9 @@ private fun ConnectDevicesTab(
                             }
                         }
 
-                        if (uiState.discoveredPeers.isEmpty() && remote.devices.isEmpty()) {
+                        if (savedDevices.isEmpty() && uiState.discoveredPeers.isEmpty() && remote.devices.isEmpty()) {
                             Text(
-                                "Turn ON 'Share This Phone' on your target device, then tap Refresh or 'Enter Code' above.",
+                                "Turn ON 'Share This Phone' on your target device, then tap Refresh or '+ Add Device' above.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1852,11 +1933,11 @@ private fun ConnectByCodeDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Connect with Code") },
+        title = { Text("Add Child Device") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Enter the Wi-Fi Connection Code (AL-...), 8-char Cloud Code, or IP:Port + PIN shown on the target phone.",
+                    "Enter the Connection Code (AL-...), 8-char Cloud Code, or IP:Port + PIN shown on the child phone.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
@@ -1885,11 +1966,11 @@ private fun ConnectByCodeDialog(
                     val raw = input.trim()
                     val decoded = LocalConnectionCode.decode(raw)
                     if (decoded != null) {
-                        LocalPeerSessionManager.connect(decoded.baseUrl, decoded.pin)
+                        LocalPeerSessionManager.connect(decoded.baseUrl, decoded.pin, context)
                         onConnected()
                     } else if (raw.contains(".") || raw.startsWith("http")) {
                         if (pinInput.length >= 4) {
-                            LocalPeerSessionManager.connect(raw, pinInput)
+                            LocalPeerSessionManager.connect(raw, pinInput, context)
                             onConnected()
                         } else {
                             Toast.makeText(context, "Enter the 4-digit PIN", Toast.LENGTH_SHORT).show()
@@ -1912,6 +1993,109 @@ private fun ConnectByCodeDialog(
                     }
                 }
             ) { Text("Connect") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun CloudSetupDialog(
+    authRepo: FirebaseAuthRepository,
+    remotePrefs: android.content.SharedPreferences,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val uiState by ServerState.state.collectAsState()
+    val remote = uiState.remote
+    val firebasePrefs = remember { context.getSharedPreferences("airlink_firebase_runtime", Context.MODE_PRIVATE) }
+
+    var serverUrl by remember {
+        mutableStateOf(
+            remote.apiBaseUrl.ifBlank { BuildConfig.REMOTE_API_BASE_URL }
+                .ifBlank { "https://airlink-signaling.onrender.com" }
+        )
+    }
+    var projectId by remember { mutableStateOf(firebasePrefs.getString("project_id", "") ?: "") }
+    var appId by remember { mutableStateOf(firebasePrefs.getString("app_id", "") ?: "") }
+    var apiKey by remember { mutableStateOf(firebasePrefs.getString("api_key", "") ?: "") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Free Cloud Setup") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Paste your free Render URL and Firebase Spark config once on both phones so Email Sign-In & Cloud Codes work over 4G/5G.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("Render Backend URL (https://...)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = projectId,
+                    onValueChange = { projectId = it },
+                    label = { Text("Firebase Project ID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = appId,
+                    onValueChange = { appId = it },
+                    label = { Text("Firebase Android App ID (1:...:android:...)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("Firebase API Key (AIza...)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                onClick = {
+                    val cleanBase = serverUrl.trim().trimEnd('/')
+                        .replaceFirst("wss://", "https://")
+                        .replaceFirst("ws://", "http://")
+                        .removeSuffix("/ws")
+                    val wss = cleanBase
+                        .replaceFirst("https://", "wss://")
+                        .replaceFirst("http://", "ws://") + "/ws"
+
+                    remotePrefs.edit()
+                        .putString("wss_url", wss)
+                        .putString("api_url", cleanBase)
+                        .apply()
+
+                    val fbConfigured = if (projectId.isNotBlank() && appId.isNotBlank() && apiKey.isNotBlank()) {
+                        authRepo.saveRuntimeFirebaseConfig(projectId, appId, apiKey)
+                    } else {
+                        authRepo.isFirebaseConfigured()
+                    }
+
+                    ServerState.updateRemote {
+                        it.copy(
+                            signalingUrl = wss,
+                            apiBaseUrl = cleanBase,
+                            isFirebaseConfigured = fbConfigured
+                        )
+                    }
+                    Toast.makeText(
+                        context,
+                        if (fbConfigured) "Cloud & Firebase saved! You can Sign In now." else "Render URL saved!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    onDismiss()
+                }
+            ) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )

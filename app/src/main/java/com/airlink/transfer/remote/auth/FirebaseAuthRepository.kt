@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import com.airlink.transfer.remote.model.awaitResult
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
 import java.util.UUID
 
@@ -13,10 +14,33 @@ class FirebaseAuthRepository(private val context: Context) {
 
     fun isFirebaseConfigured(): Boolean {
         return try {
-            FirebaseApp.getApps(context).isNotEmpty() || FirebaseApp.initializeApp(context) != null
+            if (FirebaseApp.getApps(context).isNotEmpty()) return true
+            if (runCatching { FirebaseApp.initializeApp(context) }.getOrNull() != null) return true
+            val apiKey = prefs.getString("fb_api_key", "").orEmpty().trim()
+            val appId = prefs.getString("fb_app_id", "").orEmpty().trim()
+            val projectId = prefs.getString("fb_project_id", "").orEmpty().trim()
+            if (apiKey.isNotBlank() && appId.isNotBlank() && projectId.isNotBlank()) {
+                val opts = FirebaseOptions.Builder()
+                    .setApiKey(apiKey)
+                    .setApplicationId(appId)
+                    .setProjectId(projectId)
+                    .build()
+                FirebaseApp.initializeApp(context, opts) != null
+            } else {
+                false
+            }
         } catch (_: Exception) {
             false
         }
+    }
+
+    fun saveRuntimeFirebaseConfig(projectId: String, appId: String, apiKey: String): Boolean {
+        prefs.edit()
+            .putString("fb_project_id", projectId.trim())
+            .putString("fb_app_id", appId.trim())
+            .putString("fb_api_key", apiKey.trim())
+            .apply()
+        return isFirebaseConfigured()
     }
 
     private fun authOrNull(): FirebaseAuth? {
