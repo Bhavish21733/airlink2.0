@@ -40,8 +40,11 @@ jobs:
             python3 - <<'PY'
           with open("gradle_build.log", "r", encoding="utf-8", errors="replace") as f:
               lines = f.read().splitlines()
-          err_lines = [l for l in lines if l.startswith(("e: ", "FAILURE:", "* What went wrong:", "* Try:", "> "))]
-          tail = "\n".join(err_lines[:40] if err_lines else lines[-50:])
+          err_lines = []
+          for idx_l, l in enumerate(lines):
+              if l.startswith(("e: ", "FAILURE:", "* What went wrong:")):
+                  err_lines.extend(lines[idx_l:idx_l+6])
+          tail = "\n".join(err_lines[:45] if err_lines else lines[-50:])
           chunks = [tail[i:i+3500] for i in range(0, min(len(tail), 14000), 3500)]
           for idx, c in enumerate(chunks, 1):
               esc = c.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
