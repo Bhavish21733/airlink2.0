@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AirLink — Wireless Phone Manager</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="pin-gate" class="gate hidden">
+    <div class="gate-card">
+      <div class="brand-badge">AirLink</div>
+      <h2>Connect to Device</h2>
+      <p>Enter the 4-digit pairing PIN shown on your Android screen.</p>
+      <input id="pin-input" type="password" maxlength="6" placeholder="••••" autocomplete="off" />
+      <button id="pin-submit" class="btn-primary full-btn">Unlock Dashboard</button>
+      <p id="pin-error" class="error-text"></p>
+    </div>
+  </div>
+
+  <div id="dashboard" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-badge">AirLink</span>
+        <span id="pro-badge" class="pro-pill hidden">PRO</span>
+        <span id="device-name" class="device-label">Connecting...</span>
+      </div>
+      <div class="topbar-right">
+        <span id="battery-pill" class="pill">Battery: --%</span>
+        <span id="storage-pill" class="pill">Free: --</span>
+        <span id="mirror-pill" class="pill">Mirror: Off</span>
+      </div>
+    </header>
+
+    <nav class="tab-bar">
+      <button class="tab-btn active" data-tab="files">Files</button>
+      <button class="tab-btn" data-tab="media">Photos &amp; Media</button>
+      <button class="tab-btn" data-tab="mirror">Screen Mirror</button>
+      <button class="tab-btn" data-tab="apps">Apps</button>
+      <button class="tab-btn" data-tab="sync">Clipboard &amp; Alerts</button>
+    </nav>
+
+    <main class="container">
+      <!-- FILES TAB -->
+      <section id="tab-files" class="tab-panel active">
+        <div class="card">
+          <h3>Send Files to Phone</h3>
+          <div id="drop-zone" class="drop-zone">
+            <p>Drag &amp; drop any files here (APK, PDF, ZIP, Video, Photos)</p>
+            <label class="btn-primary file-btn">
+              Select Files
+              <input id="file-input" type="file" multiple hidden />
+            </label>
+          </div>
+          <div id="progress-wrap" class="progress-wrap hidden">
+            <div id="progress-bar" class="progress-bar"></div>
+          </div>
+          <div id="upload-status" class="status-line"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Phone Downloads / AirLink</h3>
+            <div class="btn-group">
+              <button id="zip-all-btn" class="btn-ghost">Download All (ZIP · Pro)</button>
+              <button id="refresh-files" class="btn-ghost">Refresh</button>
+            </div>
+          </div>
+          <div id="file-list" class="file-table">
+            <p class="muted">Loading files...</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- MEDIA TAB -->
+      <section id="tab-media" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <div class="btn-group">
+              <button class="btn-ghost media-filter active" data-type="image">Photos</button>
+              <button class="btn-ghost media-filter" data-type="video">Videos</button>
+              <button class="btn-ghost media-filter" data-type="audio">Audio</button>
+            </div>
+            <button id="refresh-media" class="btn-ghost">Refresh</button>
+          </div>
+          <div id="media-grid" class="media-grid">
+            <p class="muted">Select a category to browse device media.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SCREEN MIRROR TAB -->
+      <section id="tab-mirror" class="tab-panel">
+        <div class="card mirror-card">
+          <div class="card-header">
+            <h3>Live Screen Mirroring</h3>
+            <div class="btn-group">
+              <button id="mirror-connect-btn" class="btn-primary">Connect Stream</button>
+              <button id="mirror-fullscreen-btn" class="btn-ghost">Fullscreen</button>
+            </div>
+          </div>
+          <p id="mirror-hint" class="muted">
+            Tap "Start Screen Mirror" on your Android phone, then click Connect Stream.
+          </p>
+          <div class="mirror-stage">
+            <img id="mirror-img" class="mirror-img hidden" alt="Live Phone Screen" />
+          </div>
+        </div>
+      </section>
+
+      <!-- APPS TAB -->
+      <section id="tab-apps" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Installed Apps &amp; APK Backup</h3>
+            <div class="btn-group">
+              <input id="app-search" class="search-input" type="search" placeholder="Search apps..." />
+              <button id="refresh-apps" class="btn-ghost">Refresh</button>
+            </div>
+          </div>
+          <div id="app-list" class="file-table">
+            <p class="muted">Loading installed apps...</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- CLIPBOARD & NOTIFICATIONS TAB -->
+      <section id="tab-sync" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Shared Clipboard</h3>
+              <button id="pull-clip-btn" class="btn-ghost">Pull from Phone</button>
+            </div>
+            <textarea id="clip-box" class="clip-box" rows="5" placeholder="Type or paste text to send to your phone clipboard..."></textarea>
+            <div class="btn-group top-gap">
+              <button id="push-clip-btn" class="btn-primary">Send to Phone Clipboard</button>
+              <span id="clip-status" class="muted"></span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Live Phone Notifications</h3>
+              <div class="btn-group">
+                <button id="clear-notifs" class="btn-ghost">Clear</button>
+                <button id="refresh-notifs" class="btn-ghost">Refresh</button>
+              </div>
+            </div>
+            <div id="notif-list" class="list-box">
+              <p class="muted">No notifications yet.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

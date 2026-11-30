@@ -1,0 +1,34 @@
+# Secrets & Credentials (NEVER COMMIT)
+.env
+.env.*
+!.env.example
+remote.properties
+!remote.properties.example
+google-services.json
+!google-services.json.example
+*serviceAccount*.json
+*firebase-adminsdk*.json
+*.jks
+*.keystore
+local.properties
+
+# Android / Gradle
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Node.js Backend
+backend/signaling/node_modules/
+npm-debug.log*

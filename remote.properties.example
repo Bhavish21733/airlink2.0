@@ -1,0 +1,4 @@
+# Copy to remote.properties (gitignored) when configuring Phase 2/3 Android Remote Mode
+REMOTE_SIGNALING_WSS_URL=wss://your-signaling-app.onrender.com
+REMOTE_API_BASE_URL=https://your-signaling-app.onrender.com
+FIREBASE_WEB_API_KEY=REPLACE_WITH_YOUR_FIREBASE_WEB_API_KEY

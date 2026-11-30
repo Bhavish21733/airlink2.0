@@ -1,0 +1,291 @@
+package com.airlink.transfer.remote.firestore
+
+import android.content.Context
+import android.os.Build
+import com.airlink.transfer.remote.auth.FirebaseAuthRepository
+import com.airlink.transfer.remote.model.IceConfigBundle
+import com.airlink.transfer.remote.model.RemoteDeviceRecord
+import com.airlink.transfer.remote.model.RemoteRole
+import com.airlink.transfer.remote.model.awaitResult
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.SetOptions
+import com.google.firebase.messaging.FirebaseMessaging
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import org.webrtc.PeerConnection
+import java.util.concurrent.TimeUnit
+
+class DeviceRegistryRepository(
+    context: Context,
+    private val authRepo: FirebaseAuthRepository
+) {
+    private val prefs = context.getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private fun firestoreOrNull(): FirebaseFirestore? {
+        if (!authRepo.isFirebaseConfigured()) return null
+        return runCatching { FirebaseFirestore.getInstance() }.getOrNull()
+    }
+
+    suspend fun registerCurrentDevice(role: RemoteRole): Result<Unit> {
+        val uid = authRepo.currentUid()
+            ?: return Result.failure(IllegalStateException("Sign in first."))
+        val db = firestoreOrNull()
+            ?: return Result.failure(IllegalStateException("Firestore unavailable."))
+
+        val deviceId = authRepo.getOrCreateDeviceId()
+        val fcmToken = fetchOrCachedFcmToken()
+
+        val payload = hashMapOf<String, Any>(
+            "deviceName" to "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            "role" to role.wireValue,
+            "platform" to "android",
+            "updatedAt" to System.currentTimeMillis().toString()
+        )
+        if (!fcmToken.isNullOrBlank()) {
+            payload["fcmToken"] = fcmToken
+        }
+
+        return try {
+            db.collection("users").document(uid)
+                .collection("devices").document(deviceId)
+                .set(payload, SetOptions.merge())
+                .awaitResult()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateFcmToken(token: String) {
+        prefs.edit().putString("fcm_token", token).apply()
+        val uid = authRepo.currentUid() ?: return
+        val db = firestoreOrNull() ?: return
+        val deviceId = authRepo.getOrCreateDeviceId()
+        runCatching {
+            db.collection("users").document(uid)
+                .collection("devices").document(deviceId)
+                .set(
+                    mapOf(
+                        "fcmToken" to token,
+                        "updatedAt" to System.currentTimeMillis().toString()
+                    ),
+                    SetOptions.merge()
+                )
+                .awaitResult()
+        }
+    }
+
+    suspend fun listAuthorizedDevices(): List<RemoteDeviceRecord> {
+        val uid = authRepo.currentUid() ?: return emptyList()
+        val db = firestoreOrNull() ?: return emptyList()
+        val localId = authRepo.getOrCreateDeviceId()
+        val list = mutableListOf<RemoteDeviceRecord>()
+
+        runCatching {
+            val ownSnap = db.collection("users").document(uid)
+                .collection("devices")
+                .get()
+                .awaitResult()
+            for (doc in ownSnap.documents) {
+                if (doc.id == localId) continue
+                list.add(
+                    RemoteDeviceRecord(
+                        deviceId = doc.id,
+                        deviceName = doc.getString("deviceName") ?: doc.id,
+                        role = doc.getString("role") ?: "managed",
+                        platform = doc.getString("platform") ?: "android",
+                        ownerUid = uid
+                    )
+                )
+            }
+        }
+
+        runCatching {
+            val grantsSnap = db.collection("pairingGrants")
+                .whereEqualTo("controllerUid", uid)
+                .whereEqualTo("active", true)
+                .get()
+                .awaitResult()
+            for (doc in grantsSnap.documents) {
+                val managedId = doc.getString("managedDeviceId") ?: continue
+                if (list.any { it.deviceId == managedId }) continue
+                list.add(
+                    RemoteDeviceRecord(
+                        deviceId = managedId,
+                        deviceName = doc.getString("managedDeviceName") ?: managedId,
+                        role = "managed",
+                        platform = "android",
+                        ownerUid = doc.getString("ownerUid") ?: uid
+                    )
+                )
+            }
+        }
+
+        return list
+    }
+
+    suspend fun createPairingCode(apiBaseUrl: String, role: RemoteRole): Result<Pair<String, String>> =
+        withContext(Dispatchers.IO) {
+            val token = authRepo.getIdToken()
+                ?: return@withContext Result.failure(IllegalStateException("Authentication required."))
+            val bodyJson = JSONObject().apply {
+                put("deviceId", authRepo.getOrCreateDeviceId())
+                put("deviceName", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                put("role", role.wireValue)
+            }
+            postAuthedJson(apiBaseUrl, "/api/pairing/create", token, bodyJson).map { json ->
+                json.getString("code") to json.optString("expiresAt", "")
+            }
+        }
+
+    suspend fun claimPairingCode(apiBaseUrl: String, code: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            val token = authRepo.getIdToken()
+                ?: return@withContext Result.failure(IllegalStateException("Authentication required."))
+            val bodyJson = JSONObject().apply {
+                put("code", code.trim())
+                put("controllerDeviceId", authRepo.getOrCreateDeviceId())
+                put("clientType", "android")
+            }
+            postAuthedJson(apiBaseUrl, "/api/pairing/claim", token, bodyJson).map { json ->
+                val grant = json.optJSONObject("grant")
+                grant?.optString("managedDeviceName").orEmpty().ifBlank { "Paired device" }
+            }
+        }
+
+    suspend fun sendBestEffortWake(apiBaseUrl: String, targetDeviceId: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            val token = authRepo.getIdToken()
+                ?: return@withContext Result.failure(IllegalStateException("Authentication required."))
+            val bodyJson = JSONObject().apply {
+                put("fromDeviceId", authRepo.getOrCreateDeviceId())
+                put("targetDeviceId", targetDeviceId)
+            }
+            postAuthedJson(apiBaseUrl, "/api/devices/wake", token, bodyJson).map { json ->
+                json.optString("note", "Best-effort FCM wake sent.")
+            }
+        }
+
+    suspend fun revokeDeviceAccess(apiBaseUrl: String, targetDeviceId: String): Result<Int> =
+        withContext(Dispatchers.IO) {
+            val token = authRepo.getIdToken()
+                ?: return@withContext Result.failure(IllegalStateException("Authentication required."))
+            val bodyJson = JSONObject().apply {
+                put("targetDeviceId", targetDeviceId)
+            }
+            postAuthedJson(apiBaseUrl, "/api/pairing/revoke", token, bodyJson).map { json ->
+                json.optInt("revokedCount", 0)
+            }
+        }
+
+    suspend fun fetchIceConfig(apiBaseUrl: String): Result<IceConfigBundle> =
+        withContext(Dispatchers.IO) {
+            val token = authRepo.getIdToken()
+                ?: return@withContext Result.failure(IllegalStateException("Authentication required."))
+            val cleanBase = apiBaseUrl.trimEnd('/')
+            val req = Request.Builder()
+                .url("$cleanBase/api/ice-config")
+                .addHeader("Authorization", "Bearer $token")
+                .get()
+                .build()
+            try {
+                http.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        return@withContext Result.failure(IllegalStateException("ICE config failed (${resp.code})"))
+                    }
+                    val json = JSONObject(raw)
+                    Result.success(parseIceConfigJson(json))
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    private fun postAuthedJson(
+        apiBaseUrl: String,
+        path: String,
+        token: String,
+        body: JSONObject
+    ): Result<JSONObject> {
+        val cleanBase = apiBaseUrl.trimEnd('/')
+        if (cleanBase.isBlank()) {
+            return Result.failure(IllegalStateException("Signaling API URL is empty."))
+        }
+        val req = Request.Builder()
+            .url("$cleanBase$path")
+            .addHeader("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        return try {
+            http.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+                if (!resp.isSuccessful) {
+                    val msg = json.optString("error", "Request failed (${resp.code})")
+                    Result.failure(IllegalStateException(msg))
+                } else {
+                    Result.success(json)
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun fetchOrCachedFcmToken(): String? {
+        if (!authRepo.isFirebaseConfigured()) return null
+        val fresh = runCatching { FirebaseMessaging.getInstance().token.awaitResult() }.getOrNull()
+        if (!fresh.isNullOrBlank()) {
+            prefs.edit().putString("fcm_token", fresh).apply()
+            return fresh
+        }
+        return prefs.getString("fcm_token", null)
+    }
+
+    companion object {
+        fun parseIceConfigJson(json: JSONObject): IceConfigBundle {
+            val servers = mutableListOf<PeerConnection.IceServer>()
+            val arr = json.optJSONArray("iceServers")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val urlsArr = item.optJSONArray("urls")
+                    val urls = mutableListOf<String>()
+                    if (urlsArr != null) {
+                        for (j in 0 until urlsArr.length()) {
+                            urlsArr.optString(j)?.takeIf { it.isNotBlank() }?.let { urls.add(it) }
+                        }
+                    } else {
+                        item.optString("urls").takeIf { it.isNotBlank() }?.let { urls.add(it) }
+                    }
+                    if (urls.isEmpty()) continue
+                    val builder = PeerConnection.IceServer.builder(urls)
+                    val user = item.optString("username")
+                    val cred = item.optString("credential")
+                    if (user.isNotBlank() && cred.isNotBlank()) {
+                        builder.setUsername(user).setPassword(cred)
+                    }
+                    servers.add(builder.createIceServer())
+                }
+            }
+            if (servers.isEmpty()) {
+                servers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+            }
+            return IceConfigBundle(
+                iceServers = servers,
+                ttlSeconds = json.optInt("ttlSeconds", 900),
+                expiresAt = json.optString("expiresAt", "")
+            )
+        }
+    }
+}

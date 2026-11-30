@@ -1,0 +1,150 @@
+package com.airlink.transfer.remote.model
+
+import com.airlink.transfer.model.SyncedNotification
+import com.airlink.transfer.remote.rtc.RemoteProtocol
+import com.google.android.gms.tasks.Task
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.webrtc.PeerConnection
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+enum class RemoteRole(val wireValue: String) {
+    MANAGED("managed"),
+    CONTROLLER("controller")
+}
+
+enum class IceTransportMode(val label: String) {
+    AUTO_ALL("Auto (P2P + TURN)"),
+    FORCE_RELAY("Force TURN Relay")
+}
+
+enum class RemotePhase(val label: String) {
+    IDLE("Offline"),
+    AUTHENTICATING("Authenticating..."),
+    SIGNALING_ONLINE("Online on Signaling"),
+    WAKING_DEVICE("Sending Best-Effort Wake..."),
+    NEGOTIATING_WEBRTC("Negotiating WebRTC..."),
+    CONNECTED_P2P("Connected (Direct P2P)"),
+    CONNECTED_TURN("Connected (TURN Relay)"),
+    RECONNECTING("Reconnecting..."),
+    ERROR("Error")
+}
+
+data class RemoteDeviceRecord(
+    val deviceId: String,
+    val deviceName: String,
+    val role: String,
+    val platform: String,
+    val ownerUid: String,
+    val isOnline: Boolean = false
+)
+
+data class OnlinePeerInfo(
+    val deviceId: String,
+    val deviceName: String,
+    val clientType: String,
+    val role: String
+)
+
+data class RemoteFileSummary(
+    val id: String,
+    val name: String,
+    val size: Long,
+    val mimeType: String,
+    val dateModifiedSec: Long = 0L
+)
+
+data class PendingConsentPrompt(
+    val fromDeviceId: String,
+    val fromClientType: String,
+    val requestType: String, // "session", "screen_view", "camera_view"
+    val extraDetail: String = ""
+)
+
+data class AssistGuidance(
+    val xNorm: Float,
+    val yNorm: Float,
+    val label: String,
+    val actionType: String = "", // "open_wifi", "open_app_settings", "open_url", "clipboard"
+    val actionValue: String = "",
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+data class AuditLogEntry(
+    val timestampMs: Long,
+    val event: String,
+    val detail: String
+)
+
+data class RemoteUiState(
+    val isFirebaseConfigured: Boolean = false,
+    val isSignedIn: Boolean = false,
+    val userEmail: String = "",
+    val uid: String = "",
+    val localDeviceId: String = "",
+    val role: RemoteRole = RemoteRole.MANAGED,
+    val signalingUrl: String = "",
+    val apiBaseUrl: String = "",
+    val remoteAccessAllowed: Boolean = true,
+    val phase: RemotePhase = RemotePhase.IDLE,
+    val isStandbyActive: Boolean = false,
+    val iceTransportMode: IceTransportMode = IceTransportMode.AUTO_ALL,
+    val activeIceCandidateType: String = "",
+    val connectedPeerId: String = "",
+    val isRemoteScreenActive: Boolean = false,
+    val isRemoteCameraActive: Boolean = false,
+    val isCameraFront: Boolean = false,
+    val isCameraAudioEnabled: Boolean = false,
+    val isTorchOn: Boolean = false,
+    val cameraResolution: String = "720p",
+    val activePairingCode: String = "",
+    val pairingExpiresAt: String = "",
+    val devices: List<RemoteDeviceRecord> = emptyList(),
+    val remoteFiles: List<RemoteFileSummary> = emptyList(),
+    val activeFileCategory: String = "airlink",
+    val activeTransfer: RemoteProtocol.TransferProgress? = null,
+    val remoteNotifications: List<SyncedNotification> = emptyList(),
+    val pendingConsent: PendingConsentPrompt? = null,
+    val assistGuidance: AssistGuidance? = null,
+    val auditLogs: List<AuditLogEntry> = emptyList(),
+    val statusMessage: String = "",
+    val errorMessage: String = ""
+)
+
+data class IceConfigBundle(
+    val iceServers: List<PeerConnection.IceServer>,
+    val ttlSeconds: Int,
+    val expiresAt: String
+)
+
+/**
+ * Extensible remote command contract.
+ * Intentionally omits AccessibilityService touch/gesture injection in Milestone 1.
+ */
+sealed interface RemoteCommand {
+    data object Ping : RemoteCommand
+    data class ListFiles(val category: String = "airlink") : RemoteCommand
+    data class DownloadFile(val fileId: String) : RemoteCommand
+    data class RenameFile(val fileId: String, val newName: String) : RemoteCommand
+    data class DeleteFile(val fileId: String) : RemoteCommand
+    data class CancelTransfer(val transferId: String) : RemoteCommand
+    data object RequestScreenView : RemoteCommand
+    data object StopScreenView : RemoteCommand
+    data class RequestCameraView(val front: Boolean, val includeAudio: Boolean, val resolution: String) : RemoteCommand
+    data object SwitchCamera : RemoteCommand
+    data class ToggleTorch(val enabled: Boolean) : RemoteCommand
+    data object StopCameraView : RemoteCommand
+    data class SendAssistGuidance(val guidance: AssistGuidance) : RemoteCommand
+}
+
+suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
+    addOnSuccessListener { result ->
+        if (cont.isActive) cont.resume(result)
+    }
+    addOnFailureListener { ex ->
+        if (cont.isActive) cont.resumeWithException(ex)
+    }
+    addOnCanceledListener {
+        cont.cancel()
+    }
+}

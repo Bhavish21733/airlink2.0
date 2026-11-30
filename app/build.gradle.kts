@@ -1,0 +1,122 @@
+import java.util.Properties
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
+val remoteProps = Properties().apply {
+    val propsFile = rootProject.file("remote.properties")
+    if (propsFile.exists()) {
+        propsFile.inputStream().use { load(it) }
+    }
+}
+
+fun remoteProp(key: String): String =
+    remoteProps.getProperty(key, "").replace("\"", "\\\"")
+
+android {
+    namespace = "com.airlink.transfer"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "com.airlink.transfer"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0.0"
+
+        buildConfigField("String", "REMOTE_SIGNALING_WSS_URL", "\"${remoteProp("REMOTE_SIGNALING_WSS_URL")}\"")
+        buildConfigField("String", "REMOTE_API_BASE_URL", "\"${remoteProp("REMOTE_API_BASE_URL")}\"")
+        buildConfigField("String", "FIREBASE_WEB_API_KEY", "\"${remoteProp("FIREBASE_WEB_API_KEY")}\"")
+
+        vectorDrawables {
+            useSupportLibrary = true
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/INDEX.LIST"
+            excludes += "/META-INF/io.netty.versions.properties"
+        }
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.09.03")
+    implementation(composeBom)
+
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+    implementation("androidx.activity:activity-compose:1.9.2")
+
+    // Jetpack Compose UI + Material 3
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+
+    // Embedded HTTP Server (Ktor CIO) for Local Wi-Fi File Transfer, Streaming & Web Dashboard
+    val ktorVersion = "2.3.12"
+    implementation("io.ktor:ktor-server-core:$ktorVersion")
+    implementation("io.ktor:ktor-server-cio:$ktorVersion")
+    implementation("io.ktor:ktor-server-cors:$ktorVersion")
+
+    // Google Play Billing for low-cost Pro subscription
+    implementation("com.android.billingclient:billing-ktx:7.1.1")
+
+    // QR Code generation for quick PC & Phone-to-Phone pairing
+    implementation("com.google.zxing:core:3.5.3")
+
+    // Firebase (Auth, Firestore, Cloud Messaging) for Remote Mode (BoM 35.2.0 merged KTX into main modules)
+    implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
+    implementation("com.google.firebase:firebase-auth")
+    implementation("com.google.firebase:firebase-firestore")
+    implementation("com.google.firebase:firebase-messaging")
+
+    // WebSocket Signaling & REST client
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // WebRTC P2P + TURN media & encrypted DataChannels
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
+
+    testImplementation("junit:junit:4.13.2")
+    debugImplementation("androidx.compose.ui:ui-tooling")
+}

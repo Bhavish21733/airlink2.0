@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Wireless arc waves -->
+    <path
+        android:pathData="M30,44 C42,30 66,30 78,44"
+        android:strokeWidth="5.5"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M38,53 C46,44 62,44 70,53"
+        android:strokeWidth="5.5"
+        android:strokeColor="#818CF8"
+        android:strokeLineCap="round" />
+    <!-- Link node / device badge -->
+    <path
+        android:fillColor="#EEF2FF"
+        android:pathData="M46,62 L62,62 C64.2,62 66,63.8 66,66 L66,78 C66,80.2 64.2,82 62,82 L46,82 C43.8,82 42,80.2 42,78 L42,66 C42,63.8 43.8,62 46,62 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M54,67 L60,73 L56.5,73 L56.5,78 L51.5,78 L51.5,73 L48,73 Z" />
+</vector>

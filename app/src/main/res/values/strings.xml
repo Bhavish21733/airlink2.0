@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">AirLink</string>
+    <string name="notification_service_label">AirLink Notification Sync</string>
+</resources>

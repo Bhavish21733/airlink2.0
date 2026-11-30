@@ -1,0 +1,41 @@
+# Experimental coturn TURN/STUN Server Configuration (Replaceable Infrastructure)
+# Copy to /etc/turnserver.conf on your VM (e.g., Oracle Cloud Always Free Ubuntu)
+
+listening-port=3478
+tls-listening-port=5349
+
+# Replace with your VM's private and public IPv4 addresses if behind 1:1 NAT
+# listening-ip=10.0.0.10
+# external-ip=YOUR_PUBLIC_IP/10.0.0.10
+
+realm=turn.yourdomain.com
+
+# Short-lived HMAC-SHA1 REST credentials shared with signaling server (TURN_SHARED_SECRET)
+lt-cred-mech
+use-auth-secret
+static-auth-secret=REPLACE_WITH_LONG_RANDOM_SECRET_MATCHING_SIGNALING
+
+# TLS certificates (required for turns:5349; e.g., Let's Encrypt)
+# cert=/etc/letsencrypt/live/turn.yourdomain.com/fullchain.pem
+# pkey=/etc/letsencrypt/live/turn.yourdomain.com/privkey.pem
+
+# Security hardening: prevent TURN relay SSRF into private/cloud-metadata networks
+no-multicast-peers
+no-loopback-peers
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+
+# Port range for WebRTC media relays (open UDP 49152-65535 in firewall / OCI Security List)
+min-port=49152
+max-port=65535
+
+fingerprint
+total-quota=100
+bps-capacity=0
+stale-nonce=600
+simple-log

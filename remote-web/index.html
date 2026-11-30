@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AirLink Remote — Controller Console</title>
+  <link rel="stylesheet" href="/remote/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand-badge">AirLink Remote</span>
+      <span id="conn-badge" class="pill">Offline</span>
+      <span id="ice-path-pill" class="pill">Path: --</span>
+    </div>
+    <div class="topbar-right">
+      <button id="theme-btn" class="btn-ghost">Light Mode</button>
+      <span id="user-pill" class="pill">Not signed in</span>
+      <button id="signout-btn" class="btn-ghost hidden">Sign Out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="localhost-banner" class="notice-banner hidden">
+      Localhost Preview Notice: <code>127.0.0.1</code> only runs in your local browser. Real remote device connections require Firebase credentials and your deployed WSS/TURN backend.
+    </div>
+
+    <!-- Setup & Firebase Auth -->
+    <section id="auth-card" class="card">
+      <h3>Remote Controller Sign In</h3>
+      <div class="two-col">
+        <div>
+          <label class="field-label">Signaling HTTPS Base URL</label>
+          <input id="api-url" class="search-input" type="url" placeholder="https://your-signaling.onrender.com" />
+        </div>
+        <div>
+          <label class="field-label">Firebase Web API Key</label>
+          <input id="fb-key" class="search-input" type="text" placeholder="AIzaSy..." />
+        </div>
+        <div>
+          <label class="field-label">Email</label>
+          <input id="auth-email" class="search-input" type="email" placeholder="you@example.com" />
+        </div>
+        <div>
+          <label class="field-label">Password</label>
+          <input id="auth-pass" class="search-input" type="password" placeholder="••••••" />
+        </div>
+      </div>
+      <div class="btn-group top-gap">
+        <button id="signin-btn" class="btn-primary">Sign In &amp; Connect</button>
+        <button id="signup-btn" class="btn-ghost">Create Account</button>
+        <span id="auth-status" class="muted"></span>
+      </div>
+    </section>
+
+    <!-- Pairing, ICE Mode & Online Devices -->
+    <section id="devices-section" class="two-col hidden">
+      <div class="card">
+        <div class="card-header">
+          <h3>Pair Managed Android Device</h3>
+          <select id="ice-mode" class="search-input compact-select">
+            <option value="all">ICE: Auto (P2P + TURN)</option>
+            <option value="relay">ICE: Force TURN Relay</option>
+          </select>
+        </div>
+        <div class="btn-group">
+          <input id="pair-code" class="search-input" type="text" maxlength="10" placeholder="8-char pairing code" />
+          <button id="claim-btn" class="btn-primary">Claim Code</button>
+        </div>
+        <p id="pair-status" class="status-line"></p>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Online Managed Devices</h3>
+          <button id="refresh-peers-btn" class="btn-ghost">Refresh</button>
+        </div>
+        <div id="peers-list" class="file-table">
+          <p class="muted">No real managed devices connected on signaling yet.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Active Remote Session -->
+    <section id="session-section" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <h3 id="session-title">Connected Session</h3>
+          <div class="btn-group">
+            <button id="revoke-btn" class="btn-ghost btn-danger">Revoke Device</button>
+            <button id="disconnect-btn" class="btn-ghost btn-danger">Disconnect</button>
+          </div>
+        </div>
+        <p id="session-status" class="status-line"></p>
+        <div id="transfer-progress-wrap" class="hidden top-gap">
+          <div class="card-header">
+            <span id="transfer-progress-label" class="muted">Transferring...</span>
+            <button id="cancel-transfer-btn" class="btn-ghost btn-danger">Cancel</button>
+          </div>
+          <div class="progress-wrap"><div id="transfer-progress-bar" class="progress-bar"></div></div>
+        </div>
+      </div>
+
+      <nav class="tab-bar">
+        <button class="tab-btn active" data-tab="files">Remote Files</button>
+        <button class="tab-btn" data-tab="screen">Screen &amp; Assist</button>
+        <button class="tab-btn" data-tab="camera">Authorized Camera</button>
+        <button class="tab-btn" data-tab="notifs">Notifications</button>
+      </nav>
+
+      <!-- REMOTE FILES -->
+      <div id="tab-files" class="tab-panel active">
+        <div class="card">
+          <h3>Upload File to Managed Phone (Encrypted WebRTC + SHA-256)</h3>
+          <div id="drop-zone" class="drop-zone">
+            <p>Drag &amp; drop a file here, or select to send to Downloads/AirLink</p>
+            <label class="btn-primary">
+              Select Files
+              <input id="file-input" type="file" multiple hidden />
+            </label>
+          </div>
+          <p id="upload-status" class="status-line"></p>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="btn-group">
+              <button class="btn-ghost file-cat active" data-cat="airlink">AirLink</button>
+              <button class="btn-ghost file-cat" data-cat="images">Photos</button>
+              <button class="btn-ghost file-cat" data-cat="videos">Videos</button>
+              <button class="btn-ghost file-cat" data-cat="audio">Audio</button>
+              <button class="btn-ghost file-cat" data-cat="documents">Docs</button>
+            </div>
+            <button id="refresh-files-btn" class="btn-ghost">Refresh</button>
+          </div>
+          <div id="remote-files" class="file-table">
+            <p class="muted">Waiting for file list...</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- SCREEN VIEW & SUPPORTED REMOTE ASSISTANCE -->
+      <div id="tab-screen" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Consent-Based Screen Viewing (View-Only)</h3>
+            <div class="btn-group">
+              <select id="screen-quality" class="search-input compact-select">
+                <option value="720p">720p · 15fps</option>
+                <option value="540p">540p · 12fps</option>
+                <option value="360p">360p · 10fps</option>
+              </select>
+              <button id="screen-req-btn" class="btn-primary">Request Screen View</button>
+              <button id="screen-stop-btn" class="btn-ghost btn-danger hidden">Stop Screen</button>
+              <button id="fullscreen-btn" class="btn-ghost">Fullscreen</button>
+            </div>
+          </div>
+          <p class="muted">Click anywhere on the video stream to place a Play-Store-safe visual guidance marker on the phone (no silent touch injection).</p>
+          <div class="mirror-stage">
+            <video id="remote-video" class="mirror-img" autoplay playsinline muted></video>
+          </div>
+          <div class="two-col top-gap">
+            <input id="assist-note" class="search-input" type="text" placeholder="Guidance note (e.g., Tap Wi-Fi Settings)" />
+            <div class="btn-group">
+              <button id="assist-wifi-btn" class="btn-ghost">Guide: Wi-Fi Settings</button>
+              <button id="assist-app-btn" class="btn-ghost">Guide: App Settings</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- AUTHORIZED REMOTE CAMERA -->
+      <div id="tab-camera" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Authorized Remote Camera (While-In-Use Foreground Consent)</h3>
+            <div class="btn-group">
+              <label class="muted"><input id="cam-audio" type="checkbox" /> Include Mic</label>
+              <select id="cam-res" class="search-input compact-select">
+                <option value="720p">720p</option>
+                <option value="480p">480p</option>
+              </select>
+            </div>
+          </div>
+          <p class="muted">Requires explicit owner approval while AirLink is open in foreground on Android 11-16. Privacy indicator remains visible.</p>
+          <div class="btn-group">
+            <button id="cam-rear-btn" class="btn-primary">Request Rear Camera</button>
+            <button id="cam-front-btn" class="btn-ghost">Request Front Camera</button>
+            <button id="cam-switch-btn" class="btn-ghost hidden">Switch Front/Rear</button>
+            <button id="cam-torch-btn" class="btn-ghost hidden">Toggle Torch</button>
+            <button id="cam-stop-btn" class="btn-ghost btn-danger hidden">Stop Camera</button>
+          </div>
+          <div class="mirror-stage">
+            <video id="camera-video" class="mirror-img" autoplay playsinline></video>
+          </div>
+        </div>
+      </div>
+
+      <!-- REMOTE NOTIFICATIONS -->
+      <div id="tab-notifs" class="tab-panel">
+        <div class="card">
+          <h3>Live Remote Notifications (Privacy-Filtered)</h3>
+          <div id="remote-notifs" class="list-box">
+            <p class="muted">No remote notifications received in this session yet.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/remote/remote.js"></script>
+</body>
+</html>

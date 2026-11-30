@@ -1,0 +1,19 @@
+{
+  "name": "airlink-signaling-server",
+  "version": "1.0.0",
+  "description": "Authenticated WebSocket signaling and ephemeral TURN credential service for AirLink remote mode.",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "firebase-admin": "^13.0.2",
+    "ws": "^8.18.0"
+  }
+}
