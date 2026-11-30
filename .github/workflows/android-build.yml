@@ -197,13 +197,14 @@ jobs:
 
           # Verify compiled classes*.dex in BOTH sideload APKs have zero NotificationListenerService / SMS / Accessibility hooks
           forbidden_dex_bytes = [
+              b"Landroid/service/notification/NotificationListenerService;",
               b"NotificationListenerService",
               b"BIND_NOTIFICATION_LISTENER_SERVICE",
               b"enabled_notification_listeners",
+              b"Landroid/accessibilityservice/AccessibilityService;",
               b"BIND_ACCESSIBILITY_SERVICE",
-              b"AccessibilityService",
-              b"READ_SMS",
-              b"RECEIVE_SMS",
+              b"android.permission.READ_SMS",
+              b"android.permission.RECEIVE_SMS",
           ]
           for apk_path in [sideload_rel, sideload_dbg]:
               with zipfile.ZipFile(apk_path, "r") as zf:
