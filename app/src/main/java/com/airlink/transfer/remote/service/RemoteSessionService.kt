@@ -665,13 +665,14 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 pendingCameraAudio = json.optBoolean("includeAudio", false)
                 pendingCameraResolution = json.optString("resolution", "720p")
 
-                if (!isAppInForeground) {
+                val canStartBg = isAppInForeground || android.provider.Settings.canDrawOverlays(applicationContext)
+                if (!canStartBg) {
                     showForegroundActionNotification(
                         "Remote Camera Request",
-                        "Open AirLink to review camera request (Android blocks background camera start)."
+                        "Allow 'Background Camera/Mic (Overlay)' in Permissions or open AirLink to start camera."
                     )
                     reportCameraRejected(
-                        "Managed device app is backgrounded. Android 11-16 requires foreground app visibility to start camera."
+                        "Child phone needs 'Display over other apps' (Permissions -> Background Camera/Mic) or AirLink open."
                     )
                     return
                 }

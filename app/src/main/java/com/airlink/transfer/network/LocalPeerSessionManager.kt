@@ -539,12 +539,23 @@ object LocalPeerSessionManager {
         audioStreamJob = scope.launch {
             var track: AudioTrack? = null
             try {
-                val req = authedGet("${s.baseUrl}/api/audio/stream?pin=${encodeParam(s.pin)}", s.pin)
-                streamClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
+                var activeResp: okhttp3.Response? = null
+                for (attempt in 1..6) {
+                    val req = authedGet("${s.baseUrl}/api/audio/stream?pin=${encodeParam(s.pin)}", s.pin)
+                    val resp = streamClient.newCall(req).execute()
+                    if (resp.isSuccessful) {
+                        activeResp = resp
+                        break
+                    }
+                    val code = resp.code
+                    resp.close()
+                    if (code != 503 || attempt == 6 || !isActive) {
                         _state.update { it.copy(isAudioListening = false, errorMessage = "Mic stream inactive on child phone.") }
                         return@launch
                     }
+                    kotlinx.coroutines.delay(450L)
+                }
+                (activeResp ?: return@launch).use { resp ->
                     val stream = DataInputStream(BufferedInputStream(resp.body?.byteStream() ?: return@launch))
                     // Consume standard 44-byte WAV header
                     stream.readFully(ByteArray(44))
