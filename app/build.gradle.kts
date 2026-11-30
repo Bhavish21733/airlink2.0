@@ -26,7 +26,7 @@ val keystoreProps = Properties().apply {
 }
 
 fun remoteProp(key: String): String =
-    remoteProps.getProperty(key, "").replace("\"", "\\\"")
+    (System.getenv(key)?.takeIf { it.isNotBlank() } ?: remoteProps.getProperty(key, "")).replace("\"", "\\\"")
 
 android {
     namespace = "com.airlink.transfer"
@@ -43,6 +43,8 @@ android {
         buildConfigField("String", "REMOTE_SIGNALING_WSS_URL", "\"${remoteProp("REMOTE_SIGNALING_WSS_URL")}\"")
         buildConfigField("String", "REMOTE_API_BASE_URL", "\"${remoteProp("REMOTE_API_BASE_URL")}\"")
         buildConfigField("String", "FIREBASE_WEB_API_KEY", "\"${remoteProp("FIREBASE_WEB_API_KEY")}\"")
+        buildConfigField("String", "FIREBASE_PROJECT_ID", "\"${remoteProp("FIREBASE_PROJECT_ID")}\"")
+        buildConfigField("String", "FIREBASE_APP_ID", "\"${remoteProp("FIREBASE_APP_ID")}\"")
 
         vectorDrawables {
             useSupportLibrary = true

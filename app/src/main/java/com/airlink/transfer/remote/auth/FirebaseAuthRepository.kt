@@ -2,6 +2,7 @@ package com.airlink.transfer.remote.auth
 
 import android.content.Context
 import android.os.Build
+import com.airlink.transfer.BuildConfig
 import com.airlink.transfer.remote.model.awaitResult
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
@@ -16,9 +17,9 @@ class FirebaseAuthRepository(private val context: Context) {
         return try {
             if (FirebaseApp.getApps(context).isNotEmpty()) return true
             if (runCatching { FirebaseApp.initializeApp(context) }.getOrNull() != null) return true
-            val apiKey = prefs.getString("fb_api_key", "").orEmpty().trim()
-            val appId = prefs.getString("fb_app_id", "").orEmpty().trim()
-            val projectId = prefs.getString("fb_project_id", "").orEmpty().trim()
+            val apiKey = prefs.getString("fb_api_key", "").orEmpty().trim().ifBlank { BuildConfig.FIREBASE_WEB_API_KEY.trim() }
+            val appId = prefs.getString("fb_app_id", "").orEmpty().trim().ifBlank { BuildConfig.FIREBASE_APP_ID.trim() }
+            val projectId = prefs.getString("fb_project_id", "").orEmpty().trim().ifBlank { BuildConfig.FIREBASE_PROJECT_ID.trim() }
             if (apiKey.isNotBlank() && appId.isNotBlank() && projectId.isNotBlank()) {
                 val opts = FirebaseOptions.Builder()
                     .setApiKey(apiKey)

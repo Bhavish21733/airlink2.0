@@ -11,6 +11,12 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      REMOTE_SIGNALING_WSS_URL: ${{ secrets.REMOTE_SIGNALING_WSS_URL || 'wss://airlink-signaling.onrender.com/ws' }}
+      REMOTE_API_BASE_URL: ${{ secrets.REMOTE_API_BASE_URL || 'https://airlink-signaling.onrender.com' }}
+      FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID || 'the-super-pro' }}
+      FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID || '1:296505274330:android:a49f017a8f02dc166b5ae3' }}
+      FIREBASE_WEB_API_KEY: ${{ secrets.FIREBASE_WEB_API_KEY }}
 
     steps:
       - name: Checkout repository
