@@ -32,7 +32,13 @@ jobs:
         with:
           gradle-version: 8.13
 
-      - name: Run Unit Tests & Build Sideload + Play Variants
+      - name: Restore Consistent CI Sideload Test Keystore
+        uses: actions/cache@v4
+        with:
+          path: /tmp/airlink-sideload-ks
+          key: airlink-sideload-test-ks-v1
+
+      - name: Run Unit Tests & Build Play + Sideload Debug Variants
         shell: bash
         run: |
           set -o pipefail
@@ -83,26 +89,69 @@ jobs:
             exit 1
           fi
 
-      - name: Audit Merged Manifests, Final APK Manifests & SHA-256
+      - name: Build Signed Non-Debuggable Sideload Release APK
         shell: bash
         run: |
+          set -euo pipefail
+          mkdir -p /tmp/airlink-sideload-ks
+          KS_FILE="/tmp/airlink-sideload-ks/sideload-dev.jks"
+          PASS_FILE="/tmp/airlink-sideload-ks/pass.txt"
+          if [ ! -f "$KS_FILE" ] || [ ! -f "$PASS_FILE" ]; then
+            PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+            printf '%s' "$PW" > "$PASS_FILE"
+            rm -f "$KS_FILE"
+            keytool -genkeypair -v \
+              -keystore "$KS_FILE" \
+              -storepass "$PW" \
+              -alias airlink_sideload \
+              -keypass "$PW" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=AirLink Sideload QA, OU=Engineering, O=AirLink, L=Bengaluru, S=KA, C=IN"
+          fi
+          PW="$(cat "$PASS_FILE")"
+          export AIRLINK_KEYSTORE_PATH="$KS_FILE"
+          export AIRLINK_KEYSTORE_PASSWORD="$PW"
+          export AIRLINK_KEY_ALIAS="airlink_sideload"
+          export AIRLINK_KEY_PASSWORD="$PW"
+          if ! gradle assembleSideloadRelease --no-daemon --console=plain 2>&1 | tee sideload_release.log; then
+            tail_txt="$(tail -n 80 sideload_release.log)"
+            esc="${tail_txt//%/%25}"
+            esc="${esc//$'\r'/}"
+            esc="${esc//$'\n'/%0A}"
+            echo "::error title=SideloadReleaseFailed::${esc}"
+            exit 1
+          fi
+
+      - name: Audit Merged Manifests, Final APKs, DEX Bytecode, Signature & SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p manifest_audit
           AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
-          SIDELOAD_APK="app/build/outputs/apk/sideload/debug/app-sideload-debug.apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+
+          SIDELOAD_REL_APK="app/build/outputs/apk/sideload/release/app-sideload-release.apk"
+          SIDELOAD_DBG_APK="app/build/outputs/apk/sideload/debug/app-sideload-debug.apk"
           PLAY_APK="app/build/outputs/apk/play/debug/app-play-debug.apk"
           PLAY_RELEASE_AAB="app/build/outputs/bundle/playRelease/app-play-release.aab"
 
+          cp app/build/intermediates/merged_manifests/sideloadRelease/processSideloadReleaseManifest/AndroidManifest.xml manifest_audit/sideload_release_merged_AndroidManifest.xml
           cp app/build/intermediates/merged_manifests/sideloadDebug/processSideloadDebugManifest/AndroidManifest.xml manifest_audit/sideload_debug_merged_AndroidManifest.xml
           cp app/build/intermediates/merged_manifests/playDebug/processPlayDebugManifest/AndroidManifest.xml manifest_audit/play_debug_merged_AndroidManifest.xml
           cp app/build/intermediates/merged_manifests/playRelease/processPlayReleaseManifest/AndroidManifest.xml manifest_audit/play_release_merged_AndroidManifest.xml
 
-          "$AAPT2" dump permissions "$SIDELOAD_APK" > manifest_audit/sideload_apk_permissions.txt
-          "$AAPT2" dump xmltree "$SIDELOAD_APK" --file AndroidManifest.xml > manifest_audit/sideload_apk_manifest_tree.txt
+          "$AAPT2" dump permissions "$SIDELOAD_REL_APK" > manifest_audit/sideload_release_apk_permissions.txt
+          "$AAPT2" dump xmltree "$SIDELOAD_REL_APK" --file AndroidManifest.xml > manifest_audit/sideload_release_apk_manifest_tree.txt
+          "$AAPT2" dump permissions "$SIDELOAD_DBG_APK" > manifest_audit/sideload_debug_apk_permissions.txt
+          "$AAPT2" dump xmltree "$SIDELOAD_DBG_APK" --file AndroidManifest.xml > manifest_audit/sideload_debug_apk_manifest_tree.txt
           "$AAPT2" dump permissions "$PLAY_APK" > manifest_audit/play_apk_permissions.txt
           "$AAPT2" dump xmltree "$PLAY_APK" --file AndroidManifest.xml > manifest_audit/play_apk_manifest_tree.txt
+          "$APKSIGNER" verify --verbose "$SIDELOAD_REL_APK" > manifest_audit/sideload_release_apksigner.txt 2>&1
 
           python3 - <<'PY'
-          import hashlib, pathlib, sys
+          import hashlib, pathlib, sys, zipfile
 
           def sha256(path):
               h = hashlib.sha256()
@@ -111,12 +160,15 @@ jobs:
                       h.update(chunk)
               return h.hexdigest()
 
-          sideload_apk = "app/build/outputs/apk/sideload/debug/app-sideload-debug.apk"
+          sideload_rel = "app/build/outputs/apk/sideload/release/app-sideload-release.apk"
+          sideload_dbg = "app/build/outputs/apk/sideload/debug/app-sideload-debug.apk"
           play_apk = "app/build/outputs/apk/play/debug/app-play-debug.apk"
           play_aab = "app/build/outputs/bundle/playRelease/app-play-release.aab"
 
-          sideload_tree = pathlib.Path("manifest_audit/sideload_apk_manifest_tree.txt").read_text()
-          sideload_perms = pathlib.Path("manifest_audit/sideload_apk_permissions.txt").read_text()
+          rel_tree = pathlib.Path("manifest_audit/sideload_release_apk_manifest_tree.txt").read_text()
+          rel_perms = pathlib.Path("manifest_audit/sideload_release_apk_permissions.txt").read_text()
+          dbg_tree = pathlib.Path("manifest_audit/sideload_debug_apk_manifest_tree.txt").read_text()
+          dbg_perms = pathlib.Path("manifest_audit/sideload_debug_apk_permissions.txt").read_text()
           play_tree = pathlib.Path("manifest_audit/play_apk_manifest_tree.txt").read_text()
           play_perms = pathlib.Path("manifest_audit/play_apk_permissions.txt").read_text()
 
@@ -129,10 +181,37 @@ jobs:
               "AccessibilityService",
               "BIND_ACCESSIBILITY_SERVICE",
           ]
-          found_bad = [tok for tok in forbidden_in_sideload if tok in sideload_tree or tok in sideload_perms]
-          if found_bad:
-              print(f"::error title=SideloadAuditFailed::Forbidden symbols found in sideload APK: {found_bad}")
+          for label, tree, perms in [("sideloadRelease", rel_tree, rel_perms), ("sideloadDebug", dbg_tree, dbg_perms)]:
+              found_bad = [tok for tok in forbidden_in_sideload if tok in tree or tok in perms]
+              if found_bad:
+                  print(f"::error title=SideloadAuditFailed::Forbidden manifest symbols in {label}: {found_bad}")
+                  sys.exit(1)
+
+          if "com.airlink.transfer.sideload" not in rel_tree:
+              print("::error title=SideloadAuditFailed::Missing com.airlink.transfer.sideload package id")
               sys.exit(1)
+
+          if "android:debuggable(0x0101000f)=(type 0x12)0xffffffff" in rel_tree:
+              print("::error title=SideloadAuditFailed::sideloadRelease must NOT be debuggable")
+              sys.exit(1)
+
+          # Verify compiled classes*.dex in BOTH sideload APKs have zero NotificationListenerService / SMS / Accessibility hooks
+          forbidden_dex_bytes = [
+              b"NotificationListenerService",
+              b"BIND_NOTIFICATION_LISTENER_SERVICE",
+              b"enabled_notification_listeners",
+              b"BIND_ACCESSIBILITY_SERVICE",
+              b"AccessibilityService",
+              b"READ_SMS",
+              b"RECEIVE_SMS",
+          ]
+          for apk_path in [sideload_rel, sideload_dbg]:
+              with zipfile.ZipFile(apk_path, "r") as zf:
+                  dex_blobs = b"\n".join(zf.read(n) for n in zf.namelist() if n.endswith(".dex"))
+              hits = [tok.decode() for tok in forbidden_dex_bytes if tok in dex_blobs]
+              if hits:
+                  print(f"::error title=DexAuditFailed::Restricted class/API references in {apk_path} DEX: {hits}")
+                  sys.exit(1)
 
           forbidden_always = ["READ_SMS", "RECEIVE_SMS", "AccessibilityService", "BIND_ACCESSIBILITY_SERVICE"]
           bad_play = [tok for tok in forbidden_always if tok in play_tree or tok in play_perms]
@@ -145,17 +224,24 @@ jobs:
               sys.exit(1)
 
           summary = "\n".join([
-              f"sideload_apk_sha256={sha256(sideload_apk)} size={pathlib.Path(sideload_apk).stat().st_size}",
+              f"sideload_release_apk_sha256={sha256(sideload_rel)} size={pathlib.Path(sideload_rel).stat().st_size}",
+              f"sideload_debug_apk_sha256={sha256(sideload_dbg)} size={pathlib.Path(sideload_dbg).stat().st_size}",
               f"play_apk_sha256={sha256(play_apk)} size={pathlib.Path(play_apk).stat().st_size}",
               f"play_aab_sha256={sha256(play_aab)} size={pathlib.Path(play_aab).stat().st_size}",
-              "--- SIDELOAD APK PERMISSIONS ---",
-              sideload_perms.strip(),
+              "--- SIDELOAD RELEASE APK PERMISSIONS ---",
+              rel_perms.strip(),
               "--- PLAY APK PERMISSIONS ---",
               play_perms.strip(),
           ])
           esc = summary.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
           print(f"::notice title=ManifestAndShaAudit::{esc}")
           PY
+
+      - name: Upload Sideload Release APK (Recommended for WhatsApp / Direct Install)
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirLink-sideload-release-apk
+          path: app/build/outputs/apk/sideload/release/app-sideload-release.apk
 
       - name: Upload Sideload Debug APK
         uses: actions/upload-artifact@v4

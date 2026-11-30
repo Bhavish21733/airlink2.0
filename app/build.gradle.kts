@@ -52,6 +52,7 @@ android {
     productFlavors {
         create("sideload") {
             dimension = "distribution"
+            applicationIdSuffix = ".sideload"
             versionNameSuffix = "-sideload"
             buildConfigField("boolean", "NOTIFICATION_SYNC_SUPPORTED", "false")
             buildConfigField("String", "DISTRIBUTION_FLAVOR", "\"sideload\"")
