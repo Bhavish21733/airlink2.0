@@ -1,27 +1,28 @@
 # AirLink Testing Report
 
 **Report Date:** 2026-11-30  
-**Environment:** Windows 11 host (`Node.js v24.19.0`, `npm 11.17.0`; **no JDK or Android SDK installed locally**).
+**Repository:** `https://github.com/Bhavish21733/airlink2.0` (`main`)
 
 ---
 
-## 1. Executed & Observed Automated Checks
+## 1. Executed & Observed Automated Checks & Builds
 
-| Area | Command / Tool | Result | Scope & Notes |
+| Area | Command / Tool | Result | Scope & Exact Observed Details |
 | :--- | :--- | :--- | :--- |
-| **Signaling Backend (`backend/signaling/`)** | `npm.cmd test` (`node --test test/*.test.js`) | **Passed (7/7 tests)** | Verified HMAC-SHA1 TURN credentials, `/healthz`, `/api/ice-config` 401/200 auth, single-use/expiring/rate-limited pairing codes (409/410/429), unauthenticated WSS rejection (4401), cross-UID hijack block (4403), PC Browser (`web`) & Android (`android`) SDP/ICE/bye relay, disconnect `peer-offline`, FCM wake reporting, `/api/pairing/revoke` session termination, and `/api/billing/verify` missing-secret handling. Uses `InMemoryPairingStore` and test token verifier. |
-| **Web JavaScript Syntax** | `node --check` on `remote-web/remote.js` & `app/src/main/assets/web/app.js` | **Passed** | Syntax valid on both local and remote web controllers. |
-| **Android Manifest & Resources** | PowerShell `[xml]` parse across `app/src/**/*.xml` | **Passed (8/8 XML files)** | Well-formed XML on manifest, adaptive icons, strings, themes, and `file_paths.xml`. |
-| **Local Web Preview (Browser Subagent)** | `preview_server.mjs` at `http://127.0.0.1:4173` | **Passed (UI Render Only)** | Verified local UI & remote sign-in layout render with HTTP 200 and zero console errors using **mock local preview data only** (`127.0.0.1` is NOT remote connectivity). |
+| **Android CI Build & Unit Tests (`testDebugUnitTest` + `assembleDebug`)** | GitHub Actions Run [`46339441334`](https://github.com/Bhavish21733/airlink2.0/actions/runs/46339441334) (commit `47df15b2eca604f4f62572ac488cbc9c2db71c7c`, JDK 17, Gradle 8.13, AGP 8.13.2, Kotlin 2.4.21, API 36) | **Passed (`conclusion=success`)** | Compiled `compileSdk = 36` / `targetSdk = 36` cleanly, passed `testDebugUnitTest` (`NotificationPrivacyFilterTest`, `RemoteProtocolTest`), built `app/build/outputs/apk/debug/app-debug.apk`, and uploaded artifact **`AirLink-debug-apk`** (`id: 15340934366`, `47,076,947` bytes). Note: compiled without `app/google-services.json` (Local Wi-Fi works immediately; Remote Firebase sign-in stays disabled until `app/google-services.json` is added). |
+| **APK SHA-256 Checksum** | `sha256sum app/build/outputs/apk/debug/app-debug.apk` in CI Run `46339441334` | **Verified** | `55496d38818ff5b8d70659f1a231b88407b83688f816536fc7a438d373aab768` |
+| **Signaling Backend (`backend/signaling/`)** | `npm.cmd test` (`node --test test/*.test.js`) | **Passed (7/7 tests)** | Verified HMAC-SHA1 TURN credentials, `/healthz`, `/api/ice-config`, pairing TTL/reuse/rate-limiting, WSS auth & cross-UID hijack block, Web & Android relay, FCM wake reporting, `/api/pairing/revoke`, and `/api/billing/verify` (`501`). |
+| **Web JavaScript Syntax** | `node --check` on `remote-web/remote.js` & `app/src/main/assets/web/app.js` | **Passed** | Zero syntax errors across local & remote dashboards. |
+| **Android Manifest & Resources** | PowerShell `[xml]` parse across `app/src/**/*.xml` | **Passed (8/8 XML files)** | Well-formed XML across manifest, adaptive icons, strings, themes, and `file_paths.xml`. |
+| **Local Web Preview (Browser Subagent)** | `preview_server.mjs` at `http://127.0.0.1:4173` | **Passed (UI Render Only)** | Rendered Local & Remote web dashboards with HTTP 200 using **mock local data only** (`127.0.0.1` is NOT remote connectivity). |
 
 ---
 
-## 2. Not Yet Executed / Blocked Locally (Requires CI / Android Studio / Physical Phones)
+## 2. Not Yet Executed (Requires User Setup, Cloud Deploy & Real Android Devices)
 
-| Item | Current Status | Reason / Blocker |
+| Item | Current Status | Remaining Action |
 | :--- | :--- | :--- |
-| **Android Gradle Compile (`assembleDebug`, `assembleRelease`, `bundleRelease`)** | **Not Compiled Locally** | JDK 17 and Android SDK are not installed on this Windows host (`android.exe` blocked by Windows Application Control `os error 4551`). Ready to build via `.github/workflows/android-build.yml` or Android Studio. |
-| **Android JVM Unit Tests (`NotificationPrivacyFilterTest`, `RemoteProtocolTest`)** | **Implemented, Not Executed Locally** | Requires JDK/Gradle runner (included in `.github/workflows/android-build.yml` via `gradle testDebugUnitTest`). |
-| **Live Firebase Auth / Firestore / FCM** | **Implemented, Not Executed** | Requires user's `app/google-services.json`, `FIREBASE_SERVICE_ACCOUNT_JSON`, and `remote.properties`. |
-| **Two-Device Cross-Network WebRTC (P2P + Forced TURN)** | **Not Executed** | Requires deployed Render signaling + Oracle `coturn` + two real Android phones across Wi-Fi and mobile data. |
-| **Real-Device Camera, Screen Mirror, File Transfers, Play Billing** | **Not Executed** | Requires APK installation on real Android hardware and Play Console License Testing setup. |
+| **Release `.apk` / Signed `.aab` (`assembleRelease`, `bundleRelease`)** | **Not Built Yet** | Generate keystore and run signed release build after updating `applicationId` and adding `app/google-services.json`. |
+| **Live Firebase Auth / Firestore / FCM** | **Not Verified Live** | Create Firebase Spark project, add `app/google-services.json` & `remote.properties`, deploy `firebase/firestore.rules`, and rebuild APK. |
+| **Cloud Signaling & TURN Deployment** | **Not Deployed** | Deploy `backend/signaling/` to Render and `coturn` to Oracle Cloud Always Free (`BACKEND_DEPLOYMENT_GUIDE.md`). |
+| **Device Install & Cross-Network Verification** | **Not Executed** | Download `AirLink-debug-apk` from GitHub Actions, install on two Android phones, and verify all items in `TESTING_CHECKLIST.md`. |

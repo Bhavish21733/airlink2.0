@@ -15,11 +15,11 @@
 - [x] `POST /api/pairing/revoke` cancels grants, emits `session-revoked`, and blocks future relay
 - [x] `POST /api/billing/verify` enforces inputs and honestly reports `501` without Play service account credentials
 
-## 2. Build & Automated Android Tests (Pending CI / Android Studio)
-- [ ] `gradle testDebugUnitTest` passes (`NotificationPrivacyFilterTest`, `RemoteProtocolTest`)
-- [ ] `gradle assembleDebug` produces `app/build/outputs/apk/debug/app-debug.apk` (`compileSdk = 36`, `targetSdk = 36`)
+## 2. Build & Automated Android Tests (GitHub Actions Run 46339441334)
+- [x] `gradle testDebugUnitTest` passes (`NotificationPrivacyFilterTest`, `RemoteProtocolTest`)
+- [x] `gradle assembleDebug` produces `app/build/outputs/apk/debug/app-debug.apk` (`compileSdk = 36`, `targetSdk = 36`, SHA-256 `55496d38818ff5b8d70659f1a231b88407b83688f816536fc7a438d373aab768`)
 - [ ] `gradle assembleRelease` & `gradle bundleRelease` produce signed `app-release.apk` and `app-release.aab`
-- [ ] Android 16 (`targetSdk 36`) edge-to-edge & large-screen (`>= 600dp`) layout verification
+- [ ] Android 16 (`targetSdk 36`) edge-to-edge & large-screen (`>= 600dp`) layout verification on real device
 
 ## 3. Local Wi-Fi Regression Tests (Real Phone + PC)
 - [ ] Local Ktor `:8080` server + PIN/QR pairing + files/photos/videos/audio/docs/APKs/ZIP
