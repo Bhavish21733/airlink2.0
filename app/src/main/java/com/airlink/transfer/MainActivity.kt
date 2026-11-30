@@ -16,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,7 +33,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var billingManager: BillingManager
     private var pendingFileCallback: ((List<Uri>) -> Unit)? = null
     private var pendingCameraStart: Triple<Boolean, Boolean, String>? = null
-    private var isDarkMode by mutableStateOf(true)
+    private var isDarkMode by mutableStateOf(false)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -87,7 +88,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val uiPrefs = getSharedPreferences("airlink_ui_prefs", Context.MODE_PRIVATE)
-        isDarkMode = uiPrefs.getBoolean("dark_mode", true)
+        isDarkMode = uiPrefs.getBoolean("dark_mode", false)
 
         billingManager = BillingManager(this)
         billingManager.startConnection()
@@ -98,9 +99,28 @@ class MainActivity : ComponentActivity() {
 
         requestNeededPermissions()
 
+        val airLightPalette = lightColorScheme(
+            primary = Color(0xFF3B5BDB),
+            onPrimary = Color.White,
+            secondary = Color(0xFF00A884),
+            onSecondary = Color.White,
+            background = Color(0xFFF5F7FB),
+            onBackground = Color(0xFF111827),
+            surface = Color.White,
+            onSurface = Color(0xFF111827),
+            surfaceVariant = Color(0xFFEEF2F8),
+            onSurfaceVariant = Color(0xFF4B5563)
+        )
+        val airDarkPalette = darkColorScheme(
+            primary = Color(0xFF5C7CFA),
+            secondary = Color(0xFF00C896),
+            background = Color(0xFF0B1120),
+            surface = Color(0xFF131C31)
+        )
+
         setContent {
             MaterialTheme(
-                colorScheme = if (isDarkMode) darkColorScheme() else lightColorScheme()
+                colorScheme = if (isDarkMode) airDarkPalette else airLightPalette
             ) {
                 AirLinkApp(
                     billingManager = billingManager,

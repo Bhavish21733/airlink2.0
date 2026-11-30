@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -88,6 +89,7 @@ import java.util.UUID
  */
 @Composable
 fun DeviceControllerWorkspace(
+    initialTool: Int = 0,
     onPickFilesToSend: ((List<android.net.Uri>) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
@@ -98,13 +100,28 @@ fun DeviceControllerWorkspace(
         remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
 
     val isLocalMode = localState.isConnected
-    var activeTool by remember { mutableIntStateOf(0) } // 0=Camera, 1=Screen, 2=Files, 3=Apps&Clip, 4=Alerts
+    var activeTool by remember(initialTool) { mutableIntStateOf(initialTool) } // 0=Camera, 1=Screen, 2=Files, 3=Apps&Clip, 4=Alerts
+
+    LaunchedEffect(initialTool) {
+        activeTool = initialTool
+        if (isLocalMode) {
+            when (initialTool) {
+                2 -> LocalPeerSessionManager.loadFiles()
+                3 -> {
+                    LocalPeerSessionManager.loadApps()
+                    LocalPeerSessionManager.pullClipboard()
+                }
+                4 -> LocalPeerSessionManager.loadNotifications()
+            }
+        }
+    }
 
     val title = if (isLocalMode) localState.deviceName.ifBlank { "Child Phone" } else {
         remote.devices.firstOrNull { it.deviceId == remote.connectedPeerId }?.deviceName ?: remote.connectedPeerId
     }
     val subtitle = if (isLocalMode) {
-        "Wi-Fi Live · Battery ${localState.batteryPercent}% · ${formatHumanBytes(localState.freeBytes)} free"
+        val health = if (localState.connectionHealthy) "Wi-Fi Live" else "Reconnecting..."
+        "$health · Battery ${localState.batteryPercent}% · ${formatHumanBytes(localState.freeBytes)} free"
     } else {
         "${remote.phase.label} · ${remote.activeIceCandidateType.ifBlank { "Encrypted WebRTC" }}"
     }
@@ -116,7 +133,7 @@ fun DeviceControllerWorkspace(
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF00A884).copy(alpha = 0.14f))
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF3B5BDB).copy(alpha = 0.12f))
         ) {
             Row(
                 modifier = Modifier
@@ -132,7 +149,7 @@ fun DeviceControllerWorkspace(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF00A884)
+                        color = Color(0xFF3B5BDB)
                     ) {
                         Icon(
                             Icons.Default.PhoneAndroid,
@@ -234,7 +251,7 @@ private fun ToolPill(
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = if (selected) Color(0xFF00A884) else MaterialTheme.colorScheme.surfaceVariant,
+        color = if (selected) Color(0xFF3B5BDB) else MaterialTheme.colorScheme.surfaceVariant,
         modifier = Modifier.clickable(onClick = onClick)
     ) {
         Row(
@@ -324,7 +341,7 @@ private fun ControllerCameraPanel(isLocalMode: Boolean) {
                             }
                         },
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00A884))
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3B5BDB))
                     ) {
                         Icon(Icons.Default.Videocam, contentDescription = null)
                         Spacer(Modifier.size(6.dp))
@@ -346,6 +363,23 @@ private fun ControllerCameraPanel(isLocalMode: Boolean) {
                         Icon(Icons.Default.Cameraswitch, contentDescription = null)
                         Spacer(Modifier.size(6.dp))
                         Text("Front Camera")
+                    }
+                }
+                if (isLocalMode) {
+                    val micActiveNow = localState.isMicOnlyActive || localState.isAudioListening
+                    OutlinedButton(
+                        onClick = {
+                            if (micActiveNow) LocalPeerSessionManager.stopOneWayAudio()
+                            else LocalPeerSessionManager.startOneWayAudio()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            if (micActiveNow) Icons.Default.Mic else Icons.Default.MicOff,
+                            contentDescription = null
+                        )
+                        Spacer(Modifier.size(6.dp))
+                        Text(if (micActiveNow) "Stop One-Way Audio" else "One-Way Audio Only (Mic Listen)")
                     }
                 }
             }

@@ -28,6 +28,7 @@ data class ServerUiState(
     val isCameraActive: Boolean = false,
     val isCameraFront: Boolean = false,
     val isCameraAudioEnabled: Boolean = false,
+    val isMicOnlyActive: Boolean = false,
     val isTorchOn: Boolean = false,
     val cameraError: String = "",
     val serverUrl: String = "",
@@ -67,13 +68,15 @@ object ServerState {
         front: Boolean,
         audio: Boolean,
         torch: Boolean,
-        error: String = ""
+        error: String = "",
+        micOnly: Boolean = false
     ) {
         _state.update {
             it.copy(
                 isCameraActive = active,
                 isCameraFront = front,
                 isCameraAudioEnabled = audio,
+                isMicOnlyActive = micOnly,
                 isTorchOn = torch,
                 cameraError = error
             )

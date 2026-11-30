@@ -46,6 +46,7 @@ data class LocalRemoteAppInfo(
 
 data class LocalPeerSessionState(
     val isConnected: Boolean = false,
+    val connectionHealthy: Boolean = false,
     val baseUrl: String = "",
     val pin: String = "",
     val deviceName: String = "",
@@ -56,6 +57,7 @@ data class LocalPeerSessionState(
     val isCameraActive: Boolean = false,
     val isCameraFront: Boolean = false,
     val isCameraAudioEnabled: Boolean = false,
+    val isMicOnlyActive: Boolean = false,
     val isTorchOn: Boolean = false,
     val notificationSyncSupported: Boolean = true,
     val isScreenStreamViewing: Boolean = false,
@@ -99,6 +101,13 @@ object LocalPeerSessionManager {
     private var cameraStreamJob: Job? = null
     private var screenStreamJob: Job? = null
     private var audioStreamJob: Job? = null
+    private var heartbeatJob: Job? = null
+
+    @Volatile
+    private var shouldStreamCamera: Boolean = false
+
+    @Volatile
+    private var shouldStreamScreen: Boolean = false
 
     fun connect(baseUrl: String, pin: String) {
         val cleanBase = normalizeBaseUrl(baseUrl)
@@ -120,6 +129,7 @@ object LocalPeerSessionManager {
                 _state.update {
                     LocalPeerSessionState(
                         isConnected = true,
+                        connectionHealthy = true,
                         baseUrl = cleanBase,
                         pin = cleanPin,
                         deviceName = status.optString("model", "Android Device"),
@@ -130,11 +140,13 @@ object LocalPeerSessionManager {
                         isCameraActive = status.optBoolean("isCameraActive", false),
                         isCameraFront = status.optBoolean("isCameraFront", false),
                         isCameraAudioEnabled = status.optBoolean("isCameraAudioEnabled", false),
+                        isMicOnlyActive = status.optBoolean("isMicOnlyActive", false),
                         isTorchOn = status.optBoolean("isTorchOn", false),
                         notificationSyncSupported = status.optBoolean("notificationSyncSupported", true),
                         statusMessage = "Connected over Local Wi-Fi"
                     )
                 }
+                startHeartbeatLoop(cleanBase, cleanPin)
                 loadFilesInternal(cleanBase, cleanPin)
                 loadNotificationsInternal(cleanBase, cleanPin)
                 loadMediaInternal(cleanBase, cleanPin, "image")
@@ -145,10 +157,23 @@ object LocalPeerSessionManager {
     }
 
     fun disconnect() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
         stopCameraStream()
         stopScreenStream()
         stopAudioPlayback()
         _state.value = LocalPeerSessionState()
+    }
+
+    private fun startHeartbeatLoop(base: String, pin: String) {
+        heartbeatJob?.cancel()
+        heartbeatJob = scope.launch {
+            while (isActive && _state.value.isConnected) {
+                kotlinx.coroutines.delay(5_000L)
+                if (!_state.value.isConnected) break
+                refreshStatusInternal(base, pin)
+            }
+        }
     }
 
     fun refreshStatus() {
@@ -158,25 +183,77 @@ object LocalPeerSessionManager {
     }
 
     private fun refreshStatusInternal(base: String, pin: String) {
-        runCatching {
+        val callResult = runCatching {
             shortClient.newCall(authedGet("$base/api/status", pin)).execute().use { resp ->
-                if (!resp.isSuccessful) return
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 JSONObject(resp.body?.string().orEmpty())
             }
-        }.onSuccess { status ->
+        }
+        callResult.onSuccess { status ->
+            val camErr = status.optString("cameraError", "")
             _state.update {
                 it.copy(
+                    connectionHealthy = true,
                     batteryPercent = status.optInt("batteryPercent", it.batteryPercent),
                     freeBytes = status.optLong("freeBytes", it.freeBytes),
                     isScreenMirroring = status.optBoolean("isScreenMirroring", false),
                     isCameraActive = status.optBoolean("isCameraActive", false),
                     isCameraFront = status.optBoolean("isCameraFront", false),
                     isCameraAudioEnabled = status.optBoolean("isCameraAudioEnabled", false),
+                    isMicOnlyActive = status.optBoolean("isMicOnlyActive", false),
                     isTorchOn = status.optBoolean("isTorchOn", false),
                     notificationSyncSupported = status.optBoolean("notificationSyncSupported", true),
-                    errorMessage = status.optString("cameraError", "").ifBlank { it.errorMessage }
+                    errorMessage = camErr
                 )
             }
+        }.onFailure {
+            _state.update {
+                it.copy(
+                    connectionHealthy = false,
+                    statusMessage = "Connection interrupted — retrying..."
+                )
+            }
+        }
+    }
+
+    fun startOneWayAudio() {
+        val s = _state.value
+        if (!s.isConnected) return
+        scope.launch {
+            _state.update { it.copy(statusMessage = "Starting one-way microphone...", errorMessage = "") }
+            val req = Request.Builder()
+                .url("${s.baseUrl}/api/audio/start")
+                .addHeader("X-AirLink-Pin", s.pin)
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build()
+            runCatching {
+                shortClient.newCall(req).execute().use { JSONObject(it.body?.string().orEmpty()) }
+            }.onSuccess { res ->
+                if (res.optBoolean("ok", false)) {
+                    _state.update { it.copy(isMicOnlyActive = true, statusMessage = "Listening to child microphone") }
+                    kotlinx.coroutines.delay(450L)
+                    startAudioPlayback()
+                } else {
+                    _state.update { it.copy(errorMessage = res.optString("error", "Mic unavailable")) }
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorMessage = err.message ?: "Failed to start audio") }
+            }
+        }
+    }
+
+    fun stopOneWayAudio() {
+        val s = _state.value
+        if (!s.isConnected) return
+        stopAudioPlayback()
+        scope.launch {
+            val req = Request.Builder()
+                .url("${s.baseUrl}/api/audio/stop")
+                .addHeader("X-AirLink-Pin", s.pin)
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build()
+            runCatching { shortClient.newCall(req).execute().close() }
+            _state.update { it.copy(isMicOnlyActive = false, statusMessage = "One-way audio stopped") }
         }
     }
 
@@ -319,12 +396,14 @@ object LocalPeerSessionManager {
     fun startCameraStream() {
         val s = _state.value
         if (!s.isConnected) return
+        shouldStreamCamera = true
         cameraStreamJob?.cancel()
         _state.update { it.copy(isCameraStreamViewing = true) }
         cameraStreamJob = scope.launch {
             streamMjpegLoop(
                 url = "${s.baseUrl}/api/camera/stream?pin=${encodeParam(s.pin)}",
                 pin = s.pin,
+                shouldRetry = { shouldStreamCamera && _state.value.isConnected },
                 onFrame = { bmp -> _cameraBitmap.value = bmp },
                 onError = { err -> _state.update { it.copy(errorMessage = err, isCameraStreamViewing = false) } }
             )
@@ -332,6 +411,7 @@ object LocalPeerSessionManager {
     }
 
     fun stopCameraStream() {
+        shouldStreamCamera = false
         cameraStreamJob?.cancel()
         cameraStreamJob = null
         _cameraBitmap.value = null
@@ -341,12 +421,14 @@ object LocalPeerSessionManager {
     fun startScreenStream() {
         val s = _state.value
         if (!s.isConnected) return
+        shouldStreamScreen = true
         screenStreamJob?.cancel()
         _state.update { it.copy(isScreenStreamViewing = true, errorMessage = "") }
         screenStreamJob = scope.launch {
             streamMjpegLoop(
                 url = "${s.baseUrl}/api/screen/stream?pin=${encodeParam(s.pin)}",
                 pin = s.pin,
+                shouldRetry = { shouldStreamScreen && _state.value.isConnected },
                 onFrame = { bmp -> _screenBitmap.value = bmp },
                 onError = { err ->
                     _state.update {
@@ -361,6 +443,7 @@ object LocalPeerSessionManager {
     }
 
     fun stopScreenStream() {
+        shouldStreamScreen = false
         screenStreamJob?.cancel()
         screenStreamJob = null
         _screenBitmap.value = null
@@ -621,39 +704,57 @@ object LocalPeerSessionManager {
     private suspend fun CoroutineScope.streamMjpegLoop(
         url: String,
         pin: String,
+        shouldRetry: () -> Boolean,
         onFrame: (Bitmap) -> Unit,
         onError: (String) -> Unit
     ) {
-        try {
-            streamClient.newCall(authedGet(url, pin)).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    onError("HTTP ${resp.code}")
+        var failures = 0
+        while (isActive && shouldRetry()) {
+            try {
+                streamClient.newCall(authedGet(url, pin)).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        failures++
+                        if (resp.code == 401 || failures >= 8) {
+                            onError("HTTP ${resp.code}")
+                            return
+                        }
+                        kotlinx.coroutines.delay(550L)
+                        return@use
+                    }
+                    failures = 0
+                    val stream = DataInputStream(BufferedInputStream(resp.body?.byteStream() ?: return@use))
+                    while (isActive && shouldRetry()) {
+                        var contentLength = -1
+                        var sawBoundary = false
+                        while (isActive && shouldRetry()) {
+                            val line = readAsciiLine(stream) ?: return@use
+                            if (line.isEmpty()) {
+                                if (sawBoundary || contentLength > 0) break
+                                continue
+                            }
+                            if (line.startsWith("--")) sawBoundary = true
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLength = line.substringAfter(":").trim().toIntOrNull() ?: -1
+                            }
+                        }
+                        if (contentLength <= 0 || contentLength > 10 * 1024 * 1024) continue
+                        val frameBytes = ByteArray(contentLength)
+                        stream.readFully(frameBytes)
+                        val bmp = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)
+                        if (bmp != null) onFrame(bmp)
+                    }
+                }
+            } catch (e: Exception) {
+                failures++
+                if (failures >= 8 || !shouldRetry()) {
+                    if (isActive && !shouldRetry()) return
+                    if (isActive) onError(e.message ?: "Stream closed")
                     return
                 }
-                val stream = DataInputStream(BufferedInputStream(resp.body?.byteStream() ?: return))
-                while (isActive) {
-                    var contentLength = -1
-                    var sawBoundary = false
-                    while (isActive) {
-                        val line = readAsciiLine(stream) ?: return
-                        if (line.isEmpty()) {
-                            if (sawBoundary || contentLength > 0) break
-                            continue
-                        }
-                        if (line.startsWith("--")) sawBoundary = true
-                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                            contentLength = line.substringAfter(":").trim().toIntOrNull() ?: -1
-                        }
-                    }
-                    if (contentLength <= 0 || contentLength > 10 * 1024 * 1024) continue
-                    val frameBytes = ByteArray(contentLength)
-                    stream.readFully(frameBytes)
-                    val bmp = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)
-                    if (bmp != null) onFrame(bmp)
-                }
             }
-        } catch (e: Exception) {
-            if (isActive) onError(e.message ?: "Stream closed")
+            if (isActive && shouldRetry()) {
+                kotlinx.coroutines.delay(500L)
+            }
         }
     }
 

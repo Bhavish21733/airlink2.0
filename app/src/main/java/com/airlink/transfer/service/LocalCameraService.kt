@@ -67,6 +67,9 @@ class LocalCameraService : Service() {
     private var currentTorch: Boolean = false
 
     @Volatile
+    private var currentMicOnly: Boolean = false
+
+    @Volatile
     private var sensorOrientation: Int = 90
 
     @Volatile
@@ -80,10 +83,37 @@ class LocalCameraService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_START_MIC_ONLY -> {
+                if (!hasMicPermission()) {
+                    ServerState.setLocalCamera(
+                        active = false,
+                        front = false,
+                        audio = false,
+                        torch = false,
+                        error = "Grant Microphone permission inside AirLink first.",
+                        micOnly = false
+                    )
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                closeCameraHardwareOnly()
+                currentMicOnly = true
+                currentAudio = true
+                currentFront = false
+                currentTorch = false
+                if (!ensureForegroundStarted(withAudio = true, withCamera = false)) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startAudioCapture()
+                publishCameraState()
+                return START_NOT_STICKY
+            }
             ACTION_SWITCH -> {
+                currentMicOnly = false
                 currentFront = !currentFront
                 if (currentFront) currentTorch = false
-                if (ensureForegroundStarted(currentAudio)) {
+                if (ensureForegroundStarted(withAudio = currentAudio, withCamera = true)) {
                     openCameraHardware(currentFront)
                 }
                 return START_NOT_STICKY
@@ -124,12 +154,13 @@ class LocalCameraService : Service() {
             return START_NOT_STICKY
         }
 
+        currentMicOnly = false
         currentFront = intent?.getBooleanExtra(EXTRA_FRONT, false) ?: false
         val wantsAudio = intent?.getBooleanExtra(EXTRA_AUDIO, false) ?: false
         currentTorch = if (currentFront) false else (intent?.getBooleanExtra(EXTRA_TORCH, false) ?: false)
         currentAudio = wantsAudio && hasMicPermission()
 
-        if (!ensureForegroundStarted(currentAudio)) {
+        if (!ensureForegroundStarted(withAudio = currentAudio, withCamera = true)) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -148,14 +179,15 @@ class LocalCameraService : Service() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-    private fun ensureForegroundStarted(withAudio: Boolean): Boolean {
+    private fun ensureForegroundStarted(withAudio: Boolean, withCamera: Boolean = true): Boolean {
         val notification = buildNotification()
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                if (withAudio && hasMicPermission()) {
+                var type = if (withCamera) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0
+                if ((withAudio || !withCamera) && hasMicPermission()) {
                     type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 }
+                if (type == 0) type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 startForeground(NOTIFICATION_ID, notification, type)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
@@ -167,7 +199,8 @@ class LocalCameraService : Service() {
                 front = currentFront,
                 audio = false,
                 torch = false,
-                error = "Android requires AirLink to be open in foreground to start camera (${sec.message})."
+                error = "Android requires AirLink to be open in foreground to start camera/mic (${sec.message}).",
+                micOnly = false
             )
             false
         }
@@ -413,11 +446,12 @@ class LocalCameraService : Service() {
 
     private fun publishCameraState() {
         ServerState.setLocalCamera(
-            active = true,
+            active = !currentMicOnly && cameraDevice != null,
             front = currentFront,
             audio = currentAudio,
             torch = currentTorch,
-            error = ""
+            error = "",
+            micOnly = currentMicOnly
         )
         val mgr = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -538,10 +572,15 @@ class LocalCameraService : Service() {
             Intent(this, LocalCameraService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE
         )
-        val camName = if (currentFront) "Front Camera" else "Rear Camera"
-        val micLabel = if (currentAudio) " + Mic" else ""
+        val titleText = if (currentMicOnly) {
+            "AirLink One-Way Audio Active"
+        } else {
+            val camName = if (currentFront) "Front Camera" else "Rear Camera"
+            val micLabel = if (currentAudio) " + Mic" else ""
+            "AirLink $camName$micLabel Active"
+        }
         return NotificationCompat.Builder(this, channelId)
-            .setContentTitle("AirLink $camName$micLabel Active")
+            .setContentTitle(titleText)
             .setContentText("Local Wi-Fi live feed running. Tap Stop anytime.")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentIntent(openIntent)
@@ -554,6 +593,7 @@ class LocalCameraService : Service() {
         const val NOTIFICATION_ID = 1003
         const val AUDIO_SAMPLE_RATE = 16000
         const val ACTION_START = "com.airlink.transfer.LOCAL_CAM_START"
+        const val ACTION_START_MIC_ONLY = "com.airlink.transfer.LOCAL_MIC_START"
         const val ACTION_STOP = "com.airlink.transfer.LOCAL_CAM_STOP"
         const val ACTION_SWITCH = "com.airlink.transfer.LOCAL_CAM_SWITCH"
         const val ACTION_TORCH = "com.airlink.transfer.LOCAL_CAM_TORCH"

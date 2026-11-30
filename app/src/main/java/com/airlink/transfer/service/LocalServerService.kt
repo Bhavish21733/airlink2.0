@@ -15,6 +15,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -69,6 +70,7 @@ class LocalServerService : Service() {
     private var activePin: String = ""
     private var nearbyManager: NearbyDiscoveryManager? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -149,6 +151,7 @@ class LocalServerService : Service() {
                         put("isCameraActive", ui.isCameraActive)
                         put("isCameraFront", ui.isCameraFront)
                         put("isCameraAudioEnabled", ui.isCameraAudioEnabled)
+                        put("isMicOnlyActive", ui.isMicOnlyActive)
                         put("isTorchOn", ui.isTorchOn)
                         put("cameraError", ui.cameraError)
                         put("notificationSyncSupported", BuildConfig.NOTIFICATION_SYNC_SUPPORTED)
@@ -522,9 +525,26 @@ class LocalServerService : Service() {
                     call.respondBytes(frame, ContentType.Image.JPEG)
                 }
 
+                post("/api/audio/start") {
+                    if (!isAuthorized(call, pin)) return@post
+                    val resJson = startOrControlMicOnly()
+                    call.respondText(resJson.toString(), ContentType.Application.Json)
+                }
+
+                post("/api/audio/stop") {
+                    if (!isAuthorized(call, pin)) return@post
+                    stopService(Intent(this@LocalServerService, LocalCameraService::class.java))
+                    ServerState.setLocalCamera(false, false, false, false, "", micOnly = false)
+                    call.respondText(
+                        JSONObject().put("ok", true).put("status", buildCameraStatusJson()).toString(),
+                        ContentType.Application.Json
+                    )
+                }
+
                 get("/api/audio/stream") {
                     if (!isAuthorized(call, pin)) return@get
-                    if (!ServerState.state.value.isCameraActive || !ServerState.state.value.isCameraAudioEnabled) {
+                    val ui = ServerState.state.value
+                    if (!ui.isMicOnlyActive && (!ui.isCameraActive || !ui.isCameraAudioEnabled)) {
                         call.respondText(
                             "Microphone audio stream is not active.",
                             status = HttpStatusCode.ServiceUnavailable
@@ -537,10 +557,10 @@ class LocalServerService : Service() {
                         try {
                             write(buildWavStreamHeader(LocalCameraService.AUDIO_SAMPLE_RATE, 1, 16))
                             flush()
-                            while (coroutineContext.isActive &&
-                                ServerState.state.value.isCameraActive &&
-                                ServerState.state.value.isCameraAudioEnabled
-                            ) {
+                            while (coroutineContext.isActive) {
+                                val cur = ServerState.state.value
+                                val audioRunningNow = cur.isMicOnlyActive || (cur.isCameraActive && cur.isCameraAudioEnabled)
+                                if (!audioRunningNow) break
                                 val chunk = audioSub.tryReceive().getOrNull()
                                 if (chunk != null) {
                                     write(chunk)
@@ -593,11 +613,35 @@ class LocalServerService : Service() {
             put("active", ui.isCameraActive)
             put("front", ui.isCameraFront)
             put("audioEnabled", ui.isCameraAudioEnabled)
+            put("micOnly", ui.isMicOnlyActive)
             put("torchOn", ui.isTorchOn)
             put("cameraPermissionGranted", hasCam)
             put("micPermissionGranted", hasMic)
             put("appInForeground", RemoteSessionService.isAppInForeground)
             put("error", ui.cameraError)
+        }
+    }
+
+    private fun startOrControlMicOnly(): JSONObject {
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            val msg = "Microphone permission not granted yet. Open AirLink -> My -> Permissions -> Allow Microphone."
+            ServerState.setLocalCamera(false, false, false, false, msg, micOnly = false)
+            return JSONObject().put("ok", false).put("needsPermission", true).put("error", msg)
+        }
+        val intent = Intent(this, LocalCameraService::class.java).apply {
+            action = LocalCameraService.ACTION_START_MIC_ONLY
+        }
+        return try {
+            ContextCompat.startForegroundService(this, intent)
+            JSONObject().put("ok", true).put("status", buildCameraStatusJson())
+        } catch (sec: SecurityException) {
+            val msg = "Open AirLink once on the phone screen (Android 11-16 while-in-use mic rule): ${sec.message}"
+            ServerState.setLocalCamera(false, false, false, false, msg, micOnly = false)
+            JSONObject().put("ok", false).put("needsForeground", true).put("error", msg)
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: "Failed to start microphone.")
         }
     }
 
@@ -717,6 +761,14 @@ class LocalServerService : Service() {
             }
         } catch (_: Exception) {
         }
+        try {
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AirLink:CpuKeepAlive").apply {
+                setReferenceCounted(false)
+                acquire(4 * 60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun releaseWifiLock() {
@@ -725,6 +777,11 @@ class LocalServerService : Service() {
         } catch (_: Exception) {
         }
         wifiLock = null
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
     }
 
     private fun buildNotification(url: String, pin: String): Notification {

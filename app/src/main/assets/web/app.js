@@ -20,6 +20,7 @@
   const camAudioToggle = document.getElementById("cam-audio-toggle");
   const camRearBtn = document.getElementById("cam-rear-btn");
   const camFrontBtn = document.getElementById("cam-front-btn");
+  const camMicOnlyBtn = document.getElementById("cam-mic-only-btn");
   const camSwitchBtn = document.getElementById("cam-switch-btn");
   const camTorchBtn = document.getElementById("cam-torch-btn");
   const camMicBtn = document.getElementById("cam-mic-btn");
@@ -99,6 +100,7 @@
       active: Boolean(data.isCameraActive),
       front: Boolean(data.isCameraFront),
       audioEnabled: Boolean(data.isCameraAudioEnabled),
+      micOnly: Boolean(data.isMicOnlyActive),
       torchOn: Boolean(data.isTorchOn),
       error: data.cameraError || ""
     });
@@ -107,9 +109,13 @@
 
   function updateCameraUi(cam) {
     currentCamState = cam;
-    camPill.textContent = cam.active ? `Camera: ${cam.front ? "Front" : "Rear"}` : "Camera: Off";
-    camRearBtn.classList.toggle("hidden", cam.active);
-    camFrontBtn.classList.toggle("hidden", cam.active);
+    const anyAudio = cam.audioEnabled || cam.micOnly;
+    camPill.textContent = cam.active
+      ? `Camera: ${cam.front ? "Front" : "Rear"}`
+      : (cam.micOnly ? "Audio: Live" : "Camera: Off");
+    camRearBtn.classList.toggle("hidden", cam.active || cam.micOnly);
+    camFrontBtn.classList.toggle("hidden", cam.active || cam.micOnly);
+    camMicOnlyBtn.classList.toggle("hidden", cam.active || cam.micOnly);
     camSwitchBtn.classList.toggle("hidden", !cam.active);
     camTorchBtn.classList.toggle("hidden", !cam.active || cam.front);
     camTorchBtn.textContent = cam.torchOn ? "Flash Off" : "Flashlight";
@@ -117,7 +123,7 @@
     camMicBtn.textContent = cam.audioEnabled ? "Mic: ON" : "Mic: OFF";
     camSnapBtn.classList.toggle("hidden", !cam.active);
     camFullscreenBtn.classList.toggle("hidden", !cam.active);
-    camStopBtn.classList.toggle("hidden", !cam.active);
+    camStopBtn.classList.toggle("hidden", !cam.active && !cam.micOnly);
 
     if (cam.active) {
       const targetSrc = `/api/camera/stream?pin=${encodeURIComponent(activePin)}`;
@@ -126,30 +132,31 @@
         camImg.dataset.streamActive = "1";
       }
       camImg.classList.remove("hidden");
-      if (cam.audioEnabled) {
-        if (!camAudioEl.dataset.streamActive) {
-          camAudioEl.src = `/api/audio/stream?pin=${encodeURIComponent(activePin)}&t=${Date.now()}`;
-          camAudioEl.dataset.streamActive = "1";
-          camAudioEl.play().catch(() => {});
-        }
-        camAudioEl.classList.remove("hidden");
-      } else {
-        camAudioEl.pause();
-        camAudioEl.removeAttribute("src");
-        delete camAudioEl.dataset.streamActive;
-        camAudioEl.classList.add("hidden");
-      }
-      camHint.textContent = `Streaming ${cam.front ? "Front" : "Rear"} Camera${cam.audioEnabled ? " + Microphone" : ""}...`;
     } else {
       camImg.removeAttribute("src");
       delete camImg.dataset.streamActive;
       camImg.classList.add("hidden");
+    }
+
+    if (anyAudio) {
+      if (!camAudioEl.dataset.streamActive) {
+        camAudioEl.src = `/api/audio/stream?pin=${encodeURIComponent(activePin)}&t=${Date.now()}`;
+        camAudioEl.dataset.streamActive = "1";
+        camAudioEl.play().catch(() => {});
+      }
+      camAudioEl.classList.remove("hidden");
+    } else {
       camAudioEl.pause();
       camAudioEl.removeAttribute("src");
       delete camAudioEl.dataset.streamActive;
       camAudioEl.classList.add("hidden");
-      camHint.textContent = cam.error || "Click Start Rear Camera or Start Front Camera. Keep AirLink open on the phone or grant Camera & Mic permissions.";
     }
+
+    camHint.textContent = cam.active
+      ? `Streaming ${cam.front ? "Front" : "Rear"} Camera${cam.audioEnabled ? " + Microphone" : ""}...`
+      : (cam.micOnly
+          ? "Streaming One-Way Microphone Audio..."
+          : (cam.error || "Click Start Rear Camera, Start Front Camera, or One-Way Audio."));
   }
 
   async function refreshCameraStatus(reconnectStream = false) {
@@ -490,6 +497,16 @@
 
   camRearBtn.addEventListener("click", () => startCamera(false));
   camFrontBtn.addEventListener("click", () => startCamera(true));
+  camMicOnlyBtn.addEventListener("click", async () => {
+    camHint.textContent = "Starting One-Way Microphone...";
+    const res = await apiFetch("/api/audio/start", { method: "POST" });
+    const data = await res.json();
+    if (!data.ok) {
+      camHint.textContent = data.error || "Microphone unavailable.";
+      return;
+    }
+    setTimeout(() => refreshCameraStatus(true), 450);
+  });
   camSwitchBtn.addEventListener("click", async () => {
     await apiFetch("/api/camera/switch", { method: "POST" });
     setTimeout(() => refreshCameraStatus(true), 400);
