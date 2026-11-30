@@ -42,9 +42,14 @@ jobs:
               lines = f.read().splitlines()
           err_lines = []
           for idx_l, l in enumerate(lines):
-              if l.startswith(("e: ", "FAILURE:", "* What went wrong:")):
-                  err_lines.extend(lines[idx_l:idx_l+6])
-          tail = "\n".join(err_lines[:45] if err_lines else lines[-50:])
+              if l.startswith(("e: ", "ERROR:", "FAILURE:", "* What went wrong:")) or "Missing class" in l:
+                  err_lines.extend(lines[max(0, idx_l-2):idx_l+10])
+          import pathlib
+          mr = pathlib.Path("app/build/outputs/mapping/playRelease/missing_rules.txt")
+          if mr.exists():
+              err_lines.append("=== missing_rules.txt ===")
+              err_lines.extend(mr.read_text(errors="replace").splitlines()[:40])
+          tail = "\n".join(err_lines[:60] if err_lines else lines[-50:])
           chunks = [tail[i:i+3500] for i in range(0, min(len(tail), 14000), 3500)]
           for idx, c in enumerate(chunks, 1):
               esc = c.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
