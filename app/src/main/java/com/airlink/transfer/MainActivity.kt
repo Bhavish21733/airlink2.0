@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
             }
             ContextCompat.startForegroundService(this, serviceIntent)
         } else {
-            RemoteSessionService.activeInstance?.stopRemoteScreenShare()
+            RemoteSessionService.stopRemoteScreenShare()
         }
     }
 

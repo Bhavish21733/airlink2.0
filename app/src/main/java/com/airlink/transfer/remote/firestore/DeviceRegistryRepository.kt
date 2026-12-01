@@ -24,7 +24,8 @@ class DeviceRegistryRepository(
     context: Context,
     private val authRepo: FirebaseAuthRepository
 ) {
-    private val prefs = context.getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
     private val http = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -44,7 +45,7 @@ class DeviceRegistryRepository(
         val deviceId = authRepo.getOrCreateDeviceId()
         val fcmToken = fetchOrCachedFcmToken()
         val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
-        val childAuth = com.airlink.transfer.remote.security.ChildAuthorizationStore(context).load()
+        val childAuth = com.airlink.transfer.remote.security.ChildAuthorizationStore(appContext).load()
 
         val payload = hashMapOf<String, Any>(
             "deviceName" to deviceName,
