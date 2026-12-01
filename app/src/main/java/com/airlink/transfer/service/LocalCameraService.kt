@@ -205,7 +205,7 @@ class LocalCameraService : Service() {
                 front = currentFront,
                 audio = false,
                 torch = false,
-                error = "Child phone needs 'Display over other apps' (Device -> Permissions) or AirLink open on screen.",
+                error = "Camera permission required or Android blocked camera service from background; open AirLink on child phone.",
                 micOnly = false
             )
             false

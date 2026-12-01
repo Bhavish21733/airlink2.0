@@ -37,6 +37,7 @@ import com.airlink.transfer.remote.model.IceConfigBundle
 import com.airlink.transfer.remote.model.OnlinePeerInfo
 import com.airlink.transfer.remote.model.PendingConsentPrompt
 import com.airlink.transfer.remote.model.RemoteDeviceRecord
+import com.airlink.transfer.remote.model.RemoteDeviceSelector
 import com.airlink.transfer.remote.model.RemotePhase
 import com.airlink.transfer.remote.model.RemoteRole
 import com.airlink.transfer.remote.model.ScreenCaptureMode
@@ -283,11 +284,58 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         )
         signalingClient = client
         scope.launch {
-            kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val regRes = kotlinx.coroutines.withContext(Dispatchers.IO) {
                 registryRepo.registerCurrentDevice(role)
+            }
+            regRes.onFailure { err ->
+                auditStore.record("DEVICE_REGISTER_FAILED", err.message ?: "Firestore device sync failed")
+            }
+            if (role == RemoteRole.MANAGED) {
+                refreshTrustedControllersFromRegistry()
             }
             client.connect(wssUrl, role)
         }
+    }
+
+    private suspend fun refreshTrustedControllersFromRegistry() {
+        val res = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            registryRepo.listAuthorizedControllerIds()
+        }
+        res.onSuccess { (authorizedIds, revokedIds) ->
+            childAuthStore.syncTrustedControllers(authorizedIds, revokedIds)
+        }
+    }
+
+    private fun acceptAuthorizedSession(fromId: String, fromClient: String, incomingSessionId: String) {
+        targetPeerId = fromId
+        activeSignalingSessionId = incomingSessionId
+        isInitiatorRole = false
+        val ice = currentIceConfig
+        if (ice != null) {
+            rtcManager?.startPeerConnection(
+                iceServers = ice.iceServers,
+                iceTransportMode = ServerState.state.value.remote.iceTransportMode,
+                isInitiator = false,
+                polite = true
+            )
+        }
+        signalingClient?.sendJson(JSONObject().apply {
+            put("type", "session-accept")
+            put("toDeviceId", fromId)
+            if (incomingSessionId.isNotBlank()) put("sessionId", incomingSessionId)
+        })
+        updateStandbyNotification("Live session with $fromId")
+        auditStore.record("SESSION_ACCEPTED", "Accepted authorized controller $fromId ($fromClient)")
+        ServerState.updateRemote {
+            it.copy(
+                pendingConsent = null,
+                pendingActionMessage = "",
+                phase = RemotePhase.NEGOTIATING_WEBRTC,
+                connectedPeerId = fromId,
+                statusMessage = "Connected to $fromId"
+            )
+        }
+        startSessionTimeoutWatchdog()
     }
 
     fun initiateRemoteConnection(peerDeviceId: String) {
@@ -346,32 +394,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                         })
                         return
                     }
-                    targetPeerId = prompt.fromDeviceId
-                    isInitiatorRole = false
-                    val ice = currentIceConfig
-                    if (ice != null) {
-                        rtcManager?.startPeerConnection(
-                            iceServers = ice.iceServers,
-                            iceTransportMode = ServerState.state.value.remote.iceTransportMode,
-                            isInitiator = false,
-                            polite = true
-                        )
-                    }
-                    signalingClient?.sendJson(JSONObject().apply {
-                        put("type", "session-accept")
-                        put("toDeviceId", prompt.fromDeviceId)
-                        if (activeSignalingSessionId.isNotBlank()) put("sessionId", activeSignalingSessionId)
-                    })
-                    auditStore.record("SESSION_ACCEPTED", "Accepted ${prompt.fromDeviceId} (${prompt.fromClientType})")
-                    ServerState.updateRemote {
-                        it.copy(
-                            phase = RemotePhase.NEGOTIATING_WEBRTC,
-                            connectedPeerId = prompt.fromDeviceId,
-                            pendingActionMessage = "",
-                            statusMessage = "Accepted connection from ${prompt.fromDeviceId}"
-                        )
-                    }
-                    startSessionTimeoutWatchdog()
+                    childAuthStore.rememberTrustedController(prompt.fromDeviceId)
+                    acceptAuthorizedSession(prompt.fromDeviceId, prompt.fromClientType, activeSignalingSessionId)
                 } else {
                     auditStore.record("SESSION_DECLINED", "Declined ${prompt.fromDeviceId}")
                     signalingClient?.sendJson(JSONObject().apply {
@@ -493,6 +517,9 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 statusMessage = "Session ended"
             )
         }
+        if (ServerState.state.value.remote.isStandbyActive) {
+            updateStandbyNotification("Standby online for remote access")
+        }
     }
 
     private fun startSessionTimeoutWatchdog() {
@@ -561,6 +588,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             )
         }
         updateStandbyNotification("Online as ${if (currentRole == RemoteRole.MANAGED) "Child Phone" else "Parent Phone"}")
+        scope.launch(Dispatchers.IO) {
+            registryRepo.touchLastSeen(currentRole)
+            if (currentRole == RemoteRole.MANAGED) {
+                refreshTrustedControllersFromRegistry()
+            }
+        }
         pendingConnectDeviceId?.let { queued ->
             pendingConnectDeviceId = null
             initiateRemoteConnection(queued)
@@ -568,28 +601,14 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     }
 
     override fun onOnlinePeers(peers: List<OnlinePeerInfo>) {
-        val onlineIds = peers.map { it.deviceId }.toSet()
         ServerState.updateRemote { state ->
-            val onlyManaged = state.role == RemoteRole.CONTROLLER
-            val merged = state.devices
-                .filter { !onlyManaged || it.role == RemoteRole.MANAGED.wireValue }
-                .map { d -> d.copy(isOnline = onlineIds.contains(d.deviceId)) }
-                .toMutableList()
-            for (p in peers) {
-                if (onlyManaged && p.role != RemoteRole.MANAGED.wireValue) continue
-                if (merged.none { it.deviceId == p.deviceId }) {
-                    merged.add(
-                        RemoteDeviceRecord(
-                            deviceId = p.deviceId,
-                            deviceName = p.deviceName,
-                            role = p.role,
-                            platform = p.clientType,
-                            ownerUid = state.uid,
-                            isOnline = true
-                        )
-                    )
-                }
-            }
+            val filterRole = if (state.role == RemoteRole.CONTROLLER) RemoteRole.MANAGED else null
+            val merged = RemoteDeviceSelector.applyOnlinePeers(
+                existing = state.devices,
+                peers = peers,
+                ownerUid = state.uid,
+                filterRole = filterRole
+            )
             state.copy(devices = merged)
         }
     }
@@ -610,8 +629,14 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                     return
                 }
                 val childAuth = childAuthStore.load()
-                val sessionDecision = ChildAuthorizationPolicy.evaluateSessionRequest(childAuth, fromId)
-                if (!sessionDecision.allowed) {
+                val sessionDecision = ChildAuthorizationPolicy.evaluateSessionRequest(
+                    config = childAuth,
+                    controllerDeviceId = fromId,
+                    requireTrustedController = true
+                )
+                if (sessionDecision.allowed) {
+                    acceptAuthorizedSession(fromId, fromClient, incomingSessionId)
+                } else if (!sessionDecision.requireForegroundPrompt) {
                     signalingClient?.sendJson(JSONObject().apply {
                         put("type", "session-reject")
                         put("toDeviceId", fromId)
@@ -619,35 +644,43 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                         put("reason", sessionDecision.reason)
                     })
                     auditStore.record("SESSION_BLOCKED", sessionDecision.reason)
-                    return
+                } else {
+                    scope.launch {
+                        refreshTrustedControllersFromRegistry()
+                        val reevaluated = ChildAuthorizationPolicy.evaluateSessionRequest(
+                            config = childAuthStore.load(),
+                            controllerDeviceId = fromId,
+                            requireTrustedController = true
+                        )
+                        if (reevaluated.allowed) {
+                            acceptAuthorizedSession(fromId, fromClient, incomingSessionId)
+                        } else if (!reevaluated.requireForegroundPrompt) {
+                            signalingClient?.sendJson(JSONObject().apply {
+                                put("type", "session-reject")
+                                put("toDeviceId", fromId)
+                                if (incomingSessionId.isNotBlank()) put("sessionId", incomingSessionId)
+                                put("reason", reevaluated.reason)
+                            })
+                            auditStore.record("SESSION_BLOCKED", reevaluated.reason)
+                        } else {
+                            activeSignalingSessionId = incomingSessionId
+                            val msg = "Unrecognized device $fromId ($fromClient) requested remote access."
+                            auditStore.record("SESSION_PROMPT_UNRECOGNIZED", msg)
+                            showForegroundActionNotification("Approve Controller in AirLink", msg)
+                            ServerState.updateRemote {
+                                it.copy(
+                                    pendingActionMessage = msg,
+                                    pendingConsent = PendingConsentPrompt(
+                                        fromDeviceId = fromId,
+                                        fromClientType = fromClient,
+                                        requestType = "session",
+                                        extraDetail = "Approve this parent/controller device before streaming"
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
-                targetPeerId = fromId
-                activeSignalingSessionId = incomingSessionId
-                isInitiatorRole = false
-                val ice = currentIceConfig
-                if (ice != null) {
-                    rtcManager?.startPeerConnection(
-                        iceServers = ice.iceServers,
-                        iceTransportMode = ServerState.state.value.remote.iceTransportMode,
-                        isInitiator = false,
-                        polite = true
-                    )
-                }
-                signalingClient?.sendJson(JSONObject().apply {
-                    put("type", "session-accept")
-                    put("toDeviceId", fromId)
-                    if (incomingSessionId.isNotBlank()) put("sessionId", incomingSessionId)
-                })
-                auditStore.record("SESSION_ACCEPTED", "Accepted authorized controller $fromId ($fromClient)")
-                ServerState.updateRemote {
-                    it.copy(
-                        pendingConsent = null,
-                        phase = RemotePhase.NEGOTIATING_WEBRTC,
-                        connectedPeerId = fromId,
-                        statusMessage = "Connected to $fromId"
-                    )
-                }
-                startSessionTimeoutWatchdog()
             }
             "session-accept" -> {
                 val ice = currentIceConfig ?: return
@@ -1248,7 +1281,9 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         connectionTimeoutJob?.cancel()
         iceRestartJob?.cancel()
         notifJob?.cancel()
-        RemoteScreenShareService.stopAll(applicationContext)
+        // Keep owner-enabled Mode B (CONTINUOUS) capture independent of temporary signaling restarts;
+        // explicit Stop / Revoke / Sign Out / TaskRemoval / system onStop still tear down Mode B.
+        RemoteScreenShareService.stopIfStandardMode(applicationContext)
         stopService(Intent(applicationContext, RemoteCameraService::class.java))
         signalingClient?.disconnect()
         fileCoordinator?.closeAll()

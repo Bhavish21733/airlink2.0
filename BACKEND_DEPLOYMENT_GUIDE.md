@@ -1,83 +1,54 @@
 # AirLink Backend Deployment Guide (Free / Replaceable Tier)
 
-This guide covers deploying the remote control plane for **AirLink** without committing any credentials to Git.
+This guide covers deploying the remote control plane for **AirLink (`v1.0.28`)** without committing any credentials to Git.
 
-> **Important Free-Tier Expectations:**
-> - **Firebase Spark**, **Render Free**, and **Oracle Cloud Always Free** are suitable for development, testing, and early rollout—they do **not** guarantee 100% uptime or unlimited bandwidth.
-> - Keep signaling (`REMOTE_SIGNALING_WSS_URL`) and TURN (`TURN_URLS`) environment-driven so you can swap hosting providers anytime with zero app rewrite.
-> - **Quickest 1-Click Deploy:** This repo includes [`render.yaml`](render.yaml) at the root — in Render choose **New + -> Blueprint** and select `https://github.com/Bhavish21733/airlink2.0` to deploy the signaling server automatically, then paste your Render URL + Firebase Spark keys into the app under **Connect -> Setup Cloud** (no APK rebuild required).
+> **Important Free-Tier & Carrier-NAT Reality:**
+> - **Firebase Spark**, **Render Free**, and **Oracle Cloud Always Free** are suitable for development, testing, and controlled use — they do **not** guarantee 100% uptime or SLA.
+> - **TURN is REQUIRED for strict carrier / symmetric NAT:** Without configuring `TURN_URLS` + `TURN_SHARED_SECRET` (or `STATIC_TURN_*`), `/api/ice-config` honestly reports `turnConfigured: false, turnMode: "stun-only"`, and roughly 20–30% of mobile carrier-to-carrier connections may fail ICE (`ICE failed`) when UDP P2P hole-punching is blocked.
+> - **Note on Verification Status:** Code and unit tests for HMAC-SHA1 TURN credential generation, signaling session security, revocation, and reconnect recovery pass locally (`9/9` in `node --test`); live cross-carrier `coturn` relay throughput has **not** yet been verified in this workspace because it requires deploying the TURN VM and running physical cellular devices.
 
 ---
 
 ## 1. Firebase Spark Setup (Auth, Firestore, FCM)
 
 1. Go to [console.firebase.google.com](https://console.firebase.google.com) -> **Create project** (Spark Free Plan).
-2. **Authentication:**
-   - Go to **Build -> Authentication -> Get started**.
-   - Enable **Email/Password** (and **Google** sign-in if desired).
-3. **Cloud Firestore:**
-   - Go to **Build -> Firestore Database -> Create database** (Production mode).
-   - Deploy rules and indexes from `firebase/firestore.rules` and `firebase/firestore.indexes.json` using Firebase CLI (`firebase deploy --only firestore`).
-   - **Quota note:** Spark gives 50k reads/day and 20k writes/day. AirLink stores *only* device metadata, short-lived pairing grants, and FCM tokens in Firestore. Never stream ICE candidates or notifications through Firestore.
-4. **Android App Registration (`google-services.json`):**
-   - Add an Android app with package name `com.airlink.transfer` (or your Play Store `applicationId`).
-   - Download `google-services.json` and place it at `app/google-services.json` (gitignored; see `app/google-services.json.example`).
-5. **Web App Config (for Remote PC Browser Dashboard):**
-   - Add a Web app in Firebase Project Settings to get your public Firebase Web config (`apiKey`, `authDomain`, `projectId`).
-6. **Service Account Key (for Node.js Signaling Server ONLY):**
-   - Project Settings -> **Service accounts -> Generate new private key**.
-   - **NEVER commit this JSON file to Git.** Store it in your cloud provider's secret environment variable (`FIREBASE_SERVICE_ACCOUNT_JSON`).
+2. **Authentication:** Enable **Email/Password** (and **Google** sign-in if desired).
+3. **Cloud Firestore:** Create database in Production mode and deploy updated rules & indexes:
+   ```bash
+   firebase deploy --only firestore
+   ```
+   *(Updated `firebase/firestore.rules` in `v1.0.28` validates `revoked`, `allowedControllerIds`, and `revokedControllerIds` on `users/{uid}/devices/{deviceId}`.)*
+4. **Android App Registration (`google-services.json`):** Register `com.airlink.transfer` (and `com.airlink.transfer.sideload` if needed) in Firebase Console and place `google-services.json` under `app/` locally (gitignored).
+5. **Service Account Key:** Generate a private key JSON for the Node.js signaling server ONLY and pass via `FIREBASE_SERVICE_ACCOUNT_JSON` secret env var (never commit).
 
 ---
 
-## 2. Temporary Signaling Server Deployment (Render Free Tier)
+## 2. Signaling Server Deployment (Render Free Tier)
 
-1. Create a **New Web Service** on [render.com](https://render.com) connected to your repo:
-   - **Root Directory:** `backend/signaling`
-   - **Build Command:** `npm install`
-   - **Start Command:** `npm start`
-   - **Health Check Path:** `/healthz`
-2. Add Environment Variables in Render (refer to `backend/signaling/.env.example`):
-   - `PORT=8080` (or Render's auto-injected `PORT`)
+1. In Render, deploy from [`render.yaml`](render.yaml) (root directory `backend/signaling`, build `npm ci --omit=dev`, start `npm start`, health check `/healthz`).
+2. Required / recommended environment variables (see `backend/signaling/.env.example`):
+   - `PORT=8080`
    - `NODE_ENV=production`
-   - `FIREBASE_PROJECT_ID=<your-project-id>`
-   - `FIREBASE_SERVICE_ACCOUNT_JSON=<paste single-line JSON of service account>`
-   - `STUN_URLS=stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302`
-   - `TURN_URLS=turn:<your-oracle-ip>:3478?transport=udp` *(leave blank initially to test direct STUN P2P first)*
-   - `TURN_SHARED_SECRET=<strong-random-32+-char-secret>` *(required once `TURN_URLS` is set)*
-   - `TURN_TTL_SECONDS=900`
-   - `PAIRING_TTL_SECONDS=600`
-   - `PAIRING_MAX_ATTEMPTS=5`
-   - `ALLOWED_ORIGINS=https://<your-web-dashboard-domain>`
-3. Note: Render's free tier spins down after ~15 minutes of inactivity (first reconnect can take 30–50 seconds).
+   - `FIREBASE_PROJECT_ID`, `FIREBASE_WEB_API_KEY`, `FIREBASE_SERVICE_ACCOUNT_JSON`
+   - `STUN_URLS=stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302,stun:stun.cloudflare.com:3478`
+   - `TURN_URLS` + `TURN_SHARED_SECRET` *(or `STATIC_TURN_URLS` + `STATIC_TURN_USERNAME` + `STATIC_TURN_CREDENTIAL`)*
+   - `SESSION_PENDING_TTL_MS=60000` *(pending `session-request` window before auto-expiry)*
+   - `SESSION_MAX_DURATION_MS=14400000` *(max active session lifetime, default 4h)*
+   - `ALLOWED_ORIGINS=https://<your-web-dashboard-origin>`
+3. Render Free spins down after ~15 minutes without HTTP traffic; first reconnect after sleep takes ~30–50s. Use `/healthz` for uptime checks.
 
 ---
 
-## 3. Experimental TURN Relay Deployment (Oracle Cloud Always Free)
+## 3. Experimental TURN Relay Deployment (`coturn` on Oracle Cloud Always Free / VPS)
 
-Many mobile carrier networks use symmetric NAT, which blocks direct WebRTC P2P (~20–30% of mobile connections). A TURN server relays encrypted WebRTC packets when direct P2P fails.
-
-1. Create an **Ubuntu VM** in **Oracle Cloud Always Free** (Ensure public IPv4 is assigned).
-2. Open Firewall Ports in **both** OCI VCN Security List **and** Ubuntu `ufw`/`iptables`:
+1. Provision an Ubuntu VM with a public IPv4 address.
+2. Open both cloud security rules and host firewall (`ufw`):
    - `3478/UDP` & `3478/TCP` (STUN / TURN)
-   - `5349/TCP` (TURNS TLS, recommended once domain/Let's Encrypt is configured)
-   - `49152-65535/UDP` (TURN media relay ports)
-3. Install `coturn`:
-   ```bash
-   sudo apt update && sudo apt install -y coturn
-   ```
-4. Copy `backend/turn/turnserver.conf.example` to `/etc/turnserver.conf`, set:
-   - `listening-ip=<VM_PRIVATE_IP>`
-   - `external-ip=<VM_PUBLIC_IP>/<VM_PRIVATE_IP>`
-   - `realm=turn.yourdomain.com`
-   - `static-auth-secret=<EXACT_SAME_SECRET_AS_SIGNALING_TURN_SHARED_SECRET>`
-   - Keep all `denied-peer-ip` rules enabled to block SSRF into private networks and `169.254.0.0/16` cloud metadata.
-5. Enable and start `coturn`:
-   ```bash
-   sudo sed -i 's/#TURNSERVER_ENABLED=1/TURNSERVER_ENABLED=1/' /etc/default/coturn
-   sudo systemctl enable --now coturn
-   ```
-6. Update `TURN_URLS` and `TURN_SHARED_SECRET` in Render env vars and redeploy signaling.
-7. Verify BOTH connection modes separately using `TESTING_CHECKLIST.md`:
-   - Mode A: `ALL` (Direct P2P / STUN)
-   - Mode B: `RELAY_ONLY` (Forced `coturn` TURN relay)
+   - `5349/TCP` (TURNS TLS once Let's Encrypt certs are configured)
+   - `49152-65535/UDP` (WebRTC relay ports)
+3. Install `coturn` and configure `/etc/turnserver.conf` from `backend/turn/turnserver.conf.example`:
+   - Set `listening-ip=<VM_PRIVATE_IP>` and `external-ip=<VM_PUBLIC_IP>/<VM_PRIVATE_IP>`
+   - Set `realm=turn.yourdomain.com`
+   - Set `use-auth-secret` + `static-auth-secret=<EXACT_SAME_TURN_SHARED_SECRET>`
+   - Keep `no-multicast-peers`, `no-loopback-peers`, and all `denied-peer-ip` ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `127.0.0.0/8`, `100.64.0.0/10`) intact to block SSRF!
+4. Configure `TURN_URLS` (e.g. `turn:turn.yourdomain.com:3478?transport=udp,turns:turn.yourdomain.com:5349?transport=tcp`) and `TURN_SHARED_SECRET` in Render, redeploy, verify `turnConfigured: true` in `/api/ice-config`, and test both `AUTO_ALL` and `FORCE_RELAY` modes between two real devices on cellular data (`DEVICE_TEST_MATRIX.md`).

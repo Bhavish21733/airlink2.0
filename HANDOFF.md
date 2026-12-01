@@ -20,15 +20,15 @@ AirLink is a 100% Cloud-connected Android Parent/Child device management suite w
      - **Notification Sync** (Play build only)
 
 2. **Child Phone (`RemoteRole.MANAGED`)**
-   - Dedicated **One-Time Child Setup & Protected Standby** screen ([`AirLinkApp.kt`](app/src/main/java/com/airlink/transfer/ui/AirLinkApp.kt)).
+   - Dedicated **One-Time Child Setup & Protected Standby** screen ([`AirLinkApp.kt`](app/src/main/java/com/airlink/transfer/ui/AirLinkApp.kt)) with explicit owner controls (`ChildAuthorizationStore`).
    - Cannot access Parent controls or initiate sessions against Parent phones.
-   - 1-time permissions persisted across reboots (`BOOT_COMPLETED`, `QUICKBOOT_POWERON`, `MY_PACKAGE_REPLACED` via [`BootCompletedReceiver.kt`](app/src/main/java/com/airlink/transfer/remote/service/BootCompletedReceiver.kt) + `START_STICKY` restore + `ConnectivityManager.NetworkCallback` in [`RemoteSessionService.kt`](app/src/main/java/com/airlink/transfer/remote/service/RemoteSessionService.kt)):
+   - Persists explicit runtime grants and remembers trusted Parent device IDs across reboots (`BOOT_COMPLETED`, `QUICKBOOT_POWERON`, `MY_PACKAGE_REPLACED` via [`BootCompletedReceiver.kt`](app/src/main/java/com/airlink/transfer/remote/service/BootCompletedReceiver.kt) + [`StandbySyncWorker.kt`](app/src/main/java/com/airlink/transfer/remote/service/StandbySyncWorker.kt) WorkManager sync + `ConnectivityManager.NetworkCallback` in [`RemoteSessionService.kt`](app/src/main/java/com/airlink/transfer/remote/service/RemoteSessionService.kt)):
      - `CAMERA`
      - `RECORD_AUDIO`
-     - `SYSTEM_ALERT_WINDOW` (`Display over other apps` — required on Android 14–16 / `targetSdk=36` to allow background Camera & Mic foreground service start)
      - Media storage permissions (`READ_MEDIA_*` / `READ_EXTERNAL_STORAGE`)
-     - Unrestricted Battery Optimization
-     - One-Time Screen Mirroring Guard (`RemoteScreenShareService` holds `MediaProjection` until reboot)
+     - Unrestricted Battery Optimization (best-effort push wake & standby resilience)
+     - Screen Sharing Modes: Mode A (`STANDARD` per-session consent) and optional Mode B (`CONTINUOUS` owner-enabled single-`VirtualDisplay` hub in `RemoteScreenShareService`, automatically cleared on stop/revocation/reboot per Android `MediaProjection` policy)
+     - Note: On Android 14–16 (`targetSdk=36`), `SYSTEM_ALERT_WINDOW` does **not** bypass foreground-service camera/mic eligibility; when AirLink is backgrounded and `RemoteCameraService` is not already active, AirLink surfaces a high-priority Pending Action Notification so the owner brings AirLink to the foreground cleanly.
 
 ---
 
@@ -54,13 +54,17 @@ Every CI run audits merged manifests, APK permissions (`aapt2`), compiled `.dex`
   - `app/src/main/java/com/airlink/transfer/update/AppUpdateManager.kt` — In-app GitHub Releases updater (with `github.com/releases/latest` rate-limit fallback)
 - **Remote Cloud & WebRTC Layer:**
   - `app/src/main/java/com/airlink/transfer/remote/auth/FirebaseAuthRepository.kt` — Firebase Auth + `BuildConfig` / runtime `FirebaseOptions` init
-  - `app/src/main/java/com/airlink/transfer/remote/firestore/DeviceRegistryRepository.kt` — Firestore device registration, pairing codes, ICE/wake API calls
-  - `app/src/main/java/com/airlink/transfer/remote/signaling/SignalingClient.kt` — Reconnecting WebSocket client (`OkHttp`)
-  - `app/src/main/java/com/airlink/transfer/remote/rtc/WebRtcPeerManager.kt` — WebRTC `PeerConnection`, `ReusableProjectionCapturer`, Camera/Mic tracks, ICE candidate queue, renegotiation glare guard
-  - `app/src/main/java/com/airlink/transfer/remote/service/RemoteSessionService.kt` — Always-online Foreground Service + `START_STICKY` restore + network callback + command dispatch
-  - `app/src/main/java/com/airlink/transfer/remote/service/RemoteCameraService.kt` — Foreground `camera|microphone` and `ACTION_START_AUDIO_ONLY` service
-  - `app/src/main/java/com/airlink/transfer/remote/service/RemoteScreenShareService.kt` — Foreground `mediaProjection` guard
-  - `app/src/main/java/com/airlink/transfer/remote/service/BootCompletedReceiver.kt` — Boot & package-update standby auto-start
+  - `app/src/main/java/com/airlink/transfer/remote/firestore/DeviceRegistryRepository.kt` — Firestore device registration (`lastSeenAt`, `revoked`, `allowedControllerIds`), pairing codes, ICE/wake API calls
+  - `app/src/main/java/com/airlink/transfer/remote/model/RemoteDeviceSelector.kt` — Multi-child selection, cloud presence reconciliation, and last-seen formatting
+  - `app/src/main/java/com/airlink/transfer/remote/security/ChildAuthorizationStore.kt` — Explicit child permissions, trusted controller memory, and pause/revoke gate
+  - `app/src/main/java/com/airlink/transfer/remote/security/NetworkTransportPolicy.kt` — Enforces HTTPS/WSS on public domains while allowing RFC1918 LAN HTTP
+  - `app/src/main/java/com/airlink/transfer/remote/signaling/SignalingClient.kt` — Reconnecting WebSocket client (`OkHttp`) with exponential backoff + jitter
+  - `app/src/main/java/com/airlink/transfer/remote/rtc/WebRtcPeerManager.kt` — WebRTC `PeerConnection`, `NegotiationController` (serialized glare/SDP/ICE locks), Camera/Mic tracks, and `RemoteProtocol` file verification
+  - `app/src/main/java/com/airlink/transfer/remote/rtc/ProjectionLifecycleManager.kt` — Single-`VirtualDisplay` Mode A / Mode B state machine
+  - `app/src/main/java/com/airlink/transfer/remote/service/RemoteSessionService.kt` — Standby `dataSync` FGS (`START_NOT_STICKY` + `onTimeout` API 35+ guard), network callback + command dispatch
+  - `app/src/main/java/com/airlink/transfer/remote/service/RemoteCameraService.kt` — Foreground `camera|microphone` and `ACTION_START_AUDIO_ONLY` service (`onTimeout` guarded)
+  - `app/src/main/java/com/airlink/transfer/remote/service/RemoteScreenShareService.kt` — Foreground `mediaProjection` single-`VirtualDisplay` service (Mode A + Mode B)
+  - `app/src/main/java/com/airlink/transfer/remote/service/BootCompletedReceiver.kt` — Enqueues `StandbySyncWorker` (`WorkManager`) on boot/update and clears stale armed screen-capture prefs
 - **Backend & Deployment:**
   - `backend/signaling/` — Node.js HTTP + WebSocket signaling relay, Firebase Admin token verification, Firestore pairing grants, STUN/TURN config
   - `render.yaml` — 1-click Render free web-service Blueprint

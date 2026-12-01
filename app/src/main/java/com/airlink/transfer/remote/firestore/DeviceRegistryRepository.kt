@@ -47,12 +47,14 @@ class DeviceRegistryRepository(
         val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
         val childAuth = com.airlink.transfer.remote.security.ChildAuthorizationStore(appContext).load()
 
+        val nowMs = System.currentTimeMillis()
         val payload = hashMapOf<String, Any>(
             "deviceName" to deviceName,
             "role" to role.wireValue,
             "platform" to "android",
             "authorizedUids" to listOf(uid),
-            "updatedAt" to System.currentTimeMillis().toString()
+            "lastSeenAt" to nowMs,
+            "updatedAt" to nowMs.toString()
         )
         if (!fcmToken.isNullOrBlank()) {
             payload["fcmToken"] = fcmToken
@@ -116,13 +118,15 @@ class DeviceRegistryRepository(
         val uid = authRepo.currentUid() ?: return
         val db = firestoreOrNull() ?: return
         val deviceId = authRepo.getOrCreateDeviceId()
+        val nowMs = System.currentTimeMillis()
         runCatching {
             db.collection("users").document(uid)
                 .collection("devices").document(deviceId)
                 .set(
                     mapOf(
                         "fcmToken" to token,
-                        "updatedAt" to System.currentTimeMillis().toString()
+                        "lastSeenAt" to nowMs,
+                        "updatedAt" to nowMs.toString()
                     ),
                     SetOptions.merge()
                 )
@@ -130,32 +134,63 @@ class DeviceRegistryRepository(
         }
     }
 
-    suspend fun listAuthorizedDevices(): List<RemoteDeviceRecord> {
-        val uid = authRepo.currentUid() ?: return emptyList()
-        val db = firestoreOrNull() ?: return emptyList()
+    suspend fun touchLastSeen(role: RemoteRole) {
+        val uid = authRepo.currentUid() ?: return
+        val db = firestoreOrNull() ?: return
+        val deviceId = authRepo.getOrCreateDeviceId()
+        val nowMs = System.currentTimeMillis()
+        runCatching {
+            db.collection("users").document(uid)
+                .collection("devices").document(deviceId)
+                .set(
+                    mapOf(
+                        "role" to role.wireValue,
+                        "lastSeenAt" to nowMs,
+                        "updatedAt" to nowMs.toString()
+                    ),
+                    SetOptions.merge()
+                )
+                .awaitResult()
+        }
+    }
+
+    suspend fun listAuthorizedDevices(): List<RemoteDeviceRecord> =
+        listAuthorizedDevicesResult().getOrDefault(emptyList())
+
+    suspend fun listAuthorizedDevicesResult(): Result<List<RemoteDeviceRecord>> {
+        val uid = authRepo.currentUid()
+            ?: return Result.failure(IllegalStateException("Sign in required to load saved devices."))
+        val db = firestoreOrNull()
+            ?: return Result.failure(IllegalStateException("Firestore unavailable."))
         val localId = authRepo.getOrCreateDeviceId()
         val list = mutableListOf<RemoteDeviceRecord>()
 
-        runCatching {
+        val ownRes = runCatching {
             val ownSnap = db.collection("users").document(uid)
                 .collection("devices")
                 .get()
                 .awaitResult()
             for (doc in ownSnap.documents) {
                 if (doc.id == localId) continue
+                if (doc.getBoolean("revoked") == true) continue
+                val lastSeen = doc.getLong("lastSeenAt")
+                    ?: doc.getString("updatedAt")?.toLongOrNull()
+                    ?: 0L
                 list.add(
                     RemoteDeviceRecord(
                         deviceId = doc.id,
                         deviceName = doc.getString("deviceName") ?: doc.id,
                         role = doc.getString("role") ?: "managed",
                         platform = doc.getString("platform") ?: "android",
-                        ownerUid = uid
+                        ownerUid = uid,
+                        lastSeenAtMs = lastSeen,
+                        revoked = false
                     )
                 )
             }
         }
 
-        runCatching {
+        val grantsRes = runCatching {
             val grantsSnap = db.collection("pairingGrants")
                 .whereEqualTo("controllerUid", uid)
                 .whereEqualTo("active", true)
@@ -164,19 +199,67 @@ class DeviceRegistryRepository(
             for (doc in grantsSnap.documents) {
                 val managedId = doc.getString("managedDeviceId") ?: continue
                 if (list.any { it.deviceId == managedId }) continue
+                val lastSeen = doc.getLong("lastSeenAt")
+                    ?: doc.getLong("createdAtMs")
+                    ?: 0L
                 list.add(
                     RemoteDeviceRecord(
                         deviceId = managedId,
                         deviceName = doc.getString("managedDeviceName") ?: managedId,
                         role = "managed",
                         platform = "android",
-                        ownerUid = doc.getString("ownerUid") ?: uid
+                        ownerUid = doc.getString("ownerUid") ?: uid,
+                        lastSeenAtMs = lastSeen,
+                        revoked = false
                     )
                 )
             }
         }
 
-        return list
+        if (ownRes.isFailure && grantsRes.isFailure) {
+            return Result.failure(ownRes.exceptionOrNull() ?: IllegalStateException("Unable to load cloud devices."))
+        }
+        return Result.success(list)
+    }
+
+    suspend fun listAuthorizedControllerIds(): Result<Pair<List<String>, Set<String>>> {
+        val uid = authRepo.currentUid()
+            ?: return Result.failure(IllegalStateException("Sign in required."))
+        val db = firestoreOrNull()
+            ?: return Result.failure(IllegalStateException("Firestore unavailable."))
+        val localId = authRepo.getOrCreateDeviceId()
+        val authorized = mutableSetOf<String>()
+        val revoked = mutableSetOf<String>()
+
+        return runCatching {
+            val ownSnap = db.collection("users").document(uid)
+                .collection("devices")
+                .get()
+                .awaitResult()
+            for (doc in ownSnap.documents) {
+                if (doc.id == localId) continue
+                val docRole = doc.getString("role") ?: ""
+                if (docRole == RemoteRole.CONTROLLER.wireValue) {
+                    if (doc.getBoolean("revoked") == true) {
+                        revoked.add(doc.id)
+                    } else {
+                        authorized.add(doc.id)
+                    }
+                }
+            }
+            val grantsSnap = db.collection("pairingGrants")
+                .whereEqualTo("managedDeviceId", localId)
+                .whereEqualTo("active", true)
+                .get()
+                .awaitResult()
+            for (doc in grantsSnap.documents) {
+                val cid = doc.getString("controllerDeviceId")?.trim().orEmpty()
+                if (cid.isNotBlank() && cid !in revoked) {
+                    authorized.add(cid)
+                }
+            }
+            authorized.toList() to revoked
+        }
     }
 
     suspend fun createPairingCode(apiBaseUrl: String, role: RemoteRole): Result<Pair<String, String>> =

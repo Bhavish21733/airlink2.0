@@ -652,7 +652,7 @@ class LocalServerService : Service() {
             ContextCompat.startForegroundService(this, intent)
             JSONObject().put("ok", true).put("status", buildCameraStatusJson())
         } catch (sec: SecurityException) {
-            val msg = "Child phone needs 'Display over other apps' (Device -> Permissions -> Background Camera/Mic) or AirLink open on screen."
+            val msg = "Microphone permission required or Android blocked audio FGS from background; open AirLink on child phone."
             ServerState.setLocalCamera(false, false, false, false, msg, micOnly = false)
             JSONObject().put("ok", false).put("needsForeground", true).put("error", msg)
         } catch (e: Exception) {
@@ -694,7 +694,7 @@ class LocalServerService : Service() {
             ContextCompat.startForegroundService(this, intent)
             JSONObject().put("ok", true).put("status", buildCameraStatusJson())
         } catch (sec: SecurityException) {
-            val msg = "Child phone needs 'Display over other apps' (Device -> Permissions -> Background Camera/Mic) or AirLink open on screen."
+            val msg = "Camera permission required or Android blocked camera FGS from background; open AirLink on child phone."
             ServerState.setLocalCamera(false, front, false, false, msg)
             JSONObject().put("ok", false).put("needsForeground", true).put("error", msg)
         } catch (e: Exception) {

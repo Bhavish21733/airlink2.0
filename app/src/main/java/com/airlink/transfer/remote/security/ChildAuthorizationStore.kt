@@ -18,7 +18,8 @@ object ChildAuthorizationPolicy {
 
     fun evaluateSessionRequest(
         config: ChildAuthorizationConfig,
-        controllerDeviceId: String
+        controllerDeviceId: String,
+        requireTrustedController: Boolean = false
     ): Decision {
         if (config.remoteAccessPaused) {
             return Decision(
@@ -30,12 +31,20 @@ object ChildAuthorizationPolicy {
         if (cleanId.isBlank()) {
             return Decision(allowed = false, reason = "Missing controller device identity.")
         }
-        if (config.restrictToAllowedControllers) {
-            val allowedSet = config.allowedControllerIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
-            if (cleanId !in allowedSet) {
+        val allowedSet = config.allowedControllerIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        if (config.restrictToAllowedControllers && cleanId !in allowedSet) {
+            return Decision(
+                allowed = false,
+                reason = "Controller device ($cleanId) is not in the approved controller list."
+            )
+        }
+        if (requireTrustedController) {
+            val trustedSet = config.trustedControllerIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+            if (cleanId !in trustedSet && cleanId !in allowedSet) {
                 return Decision(
                     allowed = false,
-                    reason = "Controller device ($cleanId) is not in the approved controller list."
+                    requireForegroundPrompt = true,
+                    reason = "Unrecognized controller device ($cleanId) requires owner approval."
                 )
             }
         }
@@ -173,12 +182,18 @@ class ChildAuthorizationStore(context: Context) {
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()
+        val rawTrusted = prefs.getString(KEY_TRUSTED_CONTROLLERS, "").orEmpty()
+        val parsedTrusted = rawTrusted.split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
         return ChildAuthorizationConfig(
             allowRearCamera = prefs.getBoolean(KEY_ALLOW_REAR_CAM, true),
             allowFrontCamera = prefs.getBoolean(KEY_ALLOW_FRONT_CAM, true),
             allowOneWayMic = prefs.getBoolean(KEY_ALLOW_MIC, true),
             allowScreenSharing = prefs.getBoolean(KEY_ALLOW_SCREEN, true),
             allowedControllerIds = parsedIds,
+            trustedControllerIds = parsedTrusted,
             restrictToAllowedControllers = prefs.getBoolean(KEY_RESTRICT_CONTROLLERS, false),
             remoteAccessPaused = prefs.getBoolean(KEY_PAUSED, false)
         )
@@ -193,6 +208,7 @@ class ChildAuthorizationStore(context: Context) {
             .putBoolean(KEY_RESTRICT_CONTROLLERS, config.restrictToAllowedControllers)
             .putBoolean(KEY_PAUSED, config.remoteAccessPaused)
             .putString(KEY_ALLOWED_CONTROLLERS, config.allowedControllerIds.joinToString(","))
+            .putString(KEY_TRUSTED_CONTROLLERS, config.trustedControllerIds.joinToString(","))
             .apply()
         ServerState.updateRemote {
             it.copy(
@@ -216,7 +232,35 @@ class ChildAuthorizationStore(context: Context) {
             } else {
                 cfg.allowedControllerIds.filterNot { it == clean }
             }
-            cfg.copy(allowedControllerIds = updated)
+            val updatedTrusted = if (allow) {
+                (cfg.trustedControllerIds + clean).filter { it.isNotBlank() }.distinct()
+            } else {
+                cfg.trustedControllerIds.filterNot { it == clean }
+            }
+            cfg.copy(allowedControllerIds = updated, trustedControllerIds = updatedTrusted)
+        }
+    }
+
+    fun rememberTrustedController(controllerId: String): ChildAuthorizationConfig {
+        val clean = controllerId.trim()
+        if (clean.isBlank()) return load()
+        return update { cfg ->
+            cfg.copy(
+                trustedControllerIds = (cfg.trustedControllerIds + clean).distinct()
+            )
+        }
+    }
+
+    fun syncTrustedControllers(
+        authorizedFromRegistry: List<String>,
+        revokedIds: Set<String> = emptySet()
+    ): ChildAuthorizationConfig {
+        val cleanAuthorized = authorizedFromRegistry.map { it.trim() }.filter { it.isNotBlank() }
+        return update { cfg ->
+            val merged = (cfg.trustedControllerIds + cleanAuthorized)
+                .filter { it.isNotBlank() && it !in revokedIds }
+                .distinct()
+            cfg.copy(trustedControllerIds = merged)
         }
     }
 
@@ -227,6 +271,7 @@ class ChildAuthorizationStore(context: Context) {
         private const val KEY_ALLOW_SCREEN = "child_auth_allow_screen"
         private const val KEY_RESTRICT_CONTROLLERS = "child_auth_restrict_controllers"
         private const val KEY_ALLOWED_CONTROLLERS = "child_auth_allowed_controllers"
+        private const val KEY_TRUSTED_CONTROLLERS = "child_auth_trusted_controllers"
         private const val KEY_PAUSED = "child_auth_remote_paused"
     }
 }

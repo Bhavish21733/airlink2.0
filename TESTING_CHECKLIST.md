@@ -4,22 +4,24 @@
 
 ---
 
-## 1. Automated Backend Tests (Local Node.js — Verified)
+## 1. Automated Backend Tests (Local Node.js — Verified 9/9)
 - [x] `GET /healthz` returns `200 OK`
-- [x] `GET /api/ice-config` enforces auth (`401`) and returns STUN + short-lived HMAC-SHA1 TURN credentials
+- [x] `GET /api/ice-config` enforces auth (`401`) and returns STUN + short-lived HMAC-SHA1 TURN credentials (`turnConfigured`, `turnMode`)
 - [x] `POST /api/pairing/create` generates 8-char single-use, time-limited pairing code
 - [x] `POST /api/pairing/claim` succeeds once, rejects reuse (`409`), rejects expired (`410`), rate-limits brute force (`429`)
-- [x] WSS rejects unauthenticated connections / timeouts (`4401`) and cross-UID device hijack (`4403`)
+- [x] WSS rejects unauthenticated connections / timeouts (`4401`), unregistered/revoked devices (`4403`), and cross-UID device hijack (`4403`)
+- [x] Same-UID `canRelay` enforces complementary roles (`controller <-> managed`), `allowedControllerIds`, and explicit `sessionId` state machine
 - [x] WSS relays `session-request`, `session-accept`, `offer`, `answer`, `ice-candidate`, `bye` for both `web` and `android` controllers
-- [x] Disconnect emits `peer-offline` to linked peer
-- [x] `POST /api/pairing/revoke` cancels grants, emits `session-revoked`, and blocks future relay
+- [x] Disconnect emits `peer-offline` to linked peer and reconnect restores `online-peers` + new `sessionId` cleanly
+- [x] `POST /api/pairing/revoke` cancels grants, marks same-UID target `revoked`, emits `session-revoked`, and blocks future auth/relay
 - [x] `POST /api/billing/verify` enforces inputs and honestly reports `501` without Play service account credentials
 
-## 2. Build, Lint, Manifest Audit, DEX Audit & Unit Tests (GitHub Actions Run 46403023080)
-- [x] `gradle testSideloadDebugUnitTest testPlayDebugUnitTest` passes (`NotificationPrivacyFilterTest`, `RemoteProtocolTest`, `LocalConnectionCodeTest`)
-- [x] `gradle assembleSideloadDebug assembleSideloadRelease assemblePlayDebug assemblePlayRelease bundlePlayRelease` passes R8, `apksigner verify`, `:app:lintVitalPlayRelease` & `:app:lintVitalSideloadRelease` (`compileSdk = 36`, `targetSdk = 36`)
+## 2. Build, Lint, Manifest Audit, DEX Audit & Unit Tests (CI Run #33 / 46595979437 baseline)
+- [x] `gradle testSideloadDebugUnitTest testPlayDebugUnitTest` passes (`ProjectionLifecycleTest`, `NegotiationControllerTest`, `FileTransferCoordinatorTest`, `SecurityAndPolicyTest`, `LocalConnectionCodeTest`, `NotificationPrivacyFilterTest`, `RemoteProtocolTest`)
+- [x] `gradle lintPlayRelease lintSideloadRelease assembleSideloadDebug assemblePlayDebug assemblePlayRelease bundlePlayRelease assembleSideloadRelease` passes R8, `apksigner verify`, and 4-variant merged-manifest FGS type/permission audits (`compileSdk = 36`, `targetSdk = 36`)
 - [x] `aapt2` + DEX bytecode audits confirm `app-sideload-release.apk` (`com.airlink.transfer.sideload`) has zero `NotificationSyncService`, `NotificationListenerService`, `enabled_notification_listeners`, `BIND_NOTIFICATION_LISTENER_SERVICE`, `READ_SMS`, `RECEIVE_SMS`, or `AccessibilityService` hooks
 - [x] `aapt2` audit confirms `app-play-debug.apk` preserves full feature set including `NotificationSyncService`
+- [x] `allowBackup="false"` and `@xml/network_security_config` (no global `usesCleartextTraffic="true"`) verified in merged manifests
 - [ ] Sign `app-play-release.aab` with your upload keystore (`GOOGLE_PLAY_RELEASE_GUIDE.md`) and upload to Play Console Internal Testing
 - [ ] Test installing `app-sideload-release.apk` (`AirLink Sideload`) via WhatsApp/browser on a physical device with Play Protect enabled
 

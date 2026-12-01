@@ -62,6 +62,7 @@ import com.airlink.transfer.model.ServerState
 import com.airlink.transfer.remote.auth.FirebaseAuthRepository
 import com.airlink.transfer.remote.firestore.DeviceRegistryRepository
 import com.airlink.transfer.remote.model.IceTransportMode
+import com.airlink.transfer.remote.model.RemoteDeviceSelector
 import com.airlink.transfer.remote.model.RemoteFileSummary
 import com.airlink.transfer.remote.model.RemotePhase
 import com.airlink.transfer.remote.model.RemoteRole
@@ -555,9 +556,20 @@ fun RemoteScreen(
                         Text("Authorized Managed Devices", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         IconButton(onClick = {
                             scope.launch {
-                                val list = registryRepo.listAuthorizedDevices()
-                                ServerState.updateRemote { it.copy(devices = list) }
-                                RemoteSessionService.activeInstance?.refreshOnlinePeers()
+                                val res = registryRepo.listAuthorizedDevicesResult()
+                                res.onSuccess { list ->
+                                    ServerState.updateRemote { st ->
+                                        st.copy(
+                                            devices = RemoteDeviceSelector.mergeAuthorizedDevices(st.devices, list),
+                                            errorMessage = ""
+                                        )
+                                    }
+                                    RemoteSessionService.activeInstance?.refreshOnlinePeers()
+                                }.onFailure { err ->
+                                    ServerState.updateRemote {
+                                        it.copy(errorMessage = err.message ?: "Failed to refresh device list")
+                                    }
+                                }
                             }
                         }) {
                             Icon(Icons.Default.Refresh, contentDescription = "Refresh devices")
@@ -574,7 +586,7 @@ fun RemoteScreen(
                             ) {
                                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
-                                        "${dev.deviceName} (${if (dev.isOnline) "Online" else "Idle/Offline"})",
+                                        "${dev.deviceName} · ${RemoteDeviceSelector.formatLastSeenLabel(dev.lastSeenAtMs, dev.isOnline)}",
                                         fontWeight = FontWeight.Medium
                                     )
                                     Text("${dev.deviceId} · ${dev.platform}", style = MaterialTheme.typography.bodySmall)

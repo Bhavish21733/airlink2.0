@@ -1,0 +1,44 @@
+# AirLink 2.0 — WebRTC, MediaProjection & Signaling Reliability Report (`v1.0.28`)
+
+**Branch:** `audit/hardening-v1.0.28`  
+**Baseline:** `61fa188825366436023520270c8e375125c77f93` (`v1.0.27`)
+
+---
+
+## 1. Hardened Component Summary
+
+1. **MediaProjection Single-`VirtualDisplay` Architecture (`RemoteScreenShareService.kt`, `ProjectionLifecycleManager.kt`):**
+   - Corrected the prior `ReusableProjectionCapturer` lifecycle defect where `VirtualDisplay` could be released and recreated repeatedly on the same `MediaProjection` token (which fails on Android 14–16).
+   - Now creates strictly **one** `VirtualDisplay` and one `SurfaceTextureHelper` per `MediaProjection` inside `RemoteScreenShareService`, registers `MediaProjection.Callback`, handles `DisplayManager.DisplayListener` / `onCapturedContentResize` via `resize()`, and separates capture ownership from WebRTC track subscription (`attachSubscriber` / `detachSubscriber`).
+   - Supports **Mode A (`STANDARD`)** (1 session per consent, `stopIfStandardMode()` tears down on stop/disconnect) and **Mode B (`CONTINUOUS`)** (owner-armed from visible AirLink activity, single `VirtualDisplay` persists across transient disconnect / `RemoteSessionService` teardown, cleared on explicit Stop, `MediaProjection.Callback.onStop()`, `onTaskRemoved`, revocation, Sign Out, or reboot).
+
+2. **WebRTC Negotiation & Track Serialization (`NegotiationController.kt`, `WebRtcPeerManager.kt`, `WebRtcEglProvider.kt`):**
+   - Serialized SDP renegotiation with `negotiationLock` (`Coroutine` Mutex / single-thread executor alignment) and explicit `makingOffer` + `polite` Perfect Negotiation glare handling in both Android (`NegotiationController.kt`) and Web (`remote-web/remote.js`).
+   - Outgoing SDP `offer`/`answer` messages wait until `setLocalDescription.onSetSuccess()` completes before transmitting over signaling.
+   - Generation-scoped ICE candidate queuing prevents stale ICE candidates from previous connections from leaking into a new `PeerConnection` or crashing before `setRemoteDescription` completes.
+   - Serialized audio/video track switches (`mediaLock`) ensure switching Camera <-> Screen <-> One-Way Mic never leaks duplicate `AudioRecord`/`AudioSource` instances.
+
+3. **Backend Signaling Security & Session State (`backend/signaling/src/pairingService.js`, `src/server.js`, `src/config.js`, `src/turnCredentials.js`):**
+   - Removed the baseline `peerUid === uid` bypass in `canRelay()` so same-account devices must be registered (`!revoked`), role-compatible (`controller <-> managed`), and permitted by child `allowedControllerIds`/`revokedControllerIds`.
+   - Enforced registered device + `!revoked` + matching role/platform on WebSocket `auth`.
+   - Added stateful `peerSessions` (`sessionId`, `pending -> active -> closed`, `sessionPendingTtlMs`, `sessionMaxDurationMs`), directional `session-request` (`controller -> managed`) and `session-accept`/`session-reject` (`managed -> controller`), and strict active-`sessionId` checks on `offer`/`answer`/`ice-candidate`/`ice-restart`.
+   - Updated `/api/ice-config` to report honest `turnConfigured` boolean and `turnMode` (`ephemeral-hmac` | `static` | `stun-only`).
+
+4. **DataChannel File Transfer Integrity (`RemoteProtocol.kt`, `MediaStorageHelper.kt`):**
+   - Added `transferId` format check (`^[a-zA-Z0-9._-]{3,64}$`), max 3 concurrent transfers, 512 MiB cap, `bytesReceived == expectedSize == bytesWrittenToSink` verification, SHA-256 checksum verification, backpressure stall timeout (`30s`), writer failure propagation before completion callbacks, and deletion of incomplete/failed `IS_PENDING` `MediaStore` entries.
+
+---
+
+## 2. Automated Verification Observed
+
+| Check / Suite | Command / Runner | Result | Scope Covered |
+| :--- | :--- | :--- | :--- |
+| **Backend Signaling, Security & Reconnect Suite** | `node --test test/signaling.test.js` | **Passed (9/9)** | HMAC TURN, `/api/ice-config` `401`/config, pairing TTL/reuse/429, WS auth timeout/`4403`, cross-UID block, Android & Web relay, revocation kill switch, same-UID registration/revocation/session state machine, same-account disconnect & reconnect recovery |
+| **Web Remote Client Syntax** | `node --check ../../remote-web/remote.js` | **Passed** | Clean syntax across WebRTC glare guard, `sessionId` binding, and jittered reconnect |
+| **Android JVM Unit Tests** | CI `testSideloadDebugUnitTest`, `testPlayDebugUnitTest` | **Passed** (Run #33 baseline; expanded `SecurityAndPolicyTest` queued for next CI run) | `ProjectionLifecycleTest`, `NegotiationControllerTest`, `FileTransferCoordinatorTest`, `SecurityAndPolicyTest`, `LocalConnectionCodeTest`, `NotificationPrivacyFilterTest`, `RemoteProtocolTest` |
+
+---
+
+## 3. Pending Live Hardware & Carrier Tests (`DEVICE_TEST_MATRIX.md`)
+
+- Physical 2-phone WebRTC media tests (`AUTO_ALL` Wi-Fi, `FORCE_RELAY` cellular NAT with live `coturn` VM, airplane-mode ICE restart, hardware camera/torch switch, Android 14–16 physical background/boot recovery) remain **Pending** physical Android hardware and deployed cloud infrastructure.

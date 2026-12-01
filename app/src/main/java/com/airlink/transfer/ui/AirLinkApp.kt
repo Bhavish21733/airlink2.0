@@ -116,6 +116,8 @@ import com.airlink.transfer.model.ServerState
 import com.airlink.transfer.remote.auth.FirebaseAuthRepository
 import com.airlink.transfer.remote.firestore.DeviceRegistryRepository
 import com.airlink.transfer.remote.model.IceTransportMode
+import com.airlink.transfer.remote.model.RemoteDeviceRecord
+import com.airlink.transfer.remote.model.RemoteDeviceSelector
 import com.airlink.transfer.remote.model.RemotePhase
 import com.airlink.transfer.remote.model.RemoteRole
 import com.airlink.transfer.remote.model.ScreenCaptureMode
@@ -133,6 +135,28 @@ import kotlinx.coroutines.withContext
 private val BrandBlue = Color(0xFF3B5BDB)
 private val BrandIndigo = Color(0xFF4C6EF5)
 private val BrandEmerald = Color(0xFF0CA678)
+
+private suspend fun syncManagedDevicesFromCloud(
+    registryRepo: DeviceRegistryRepository
+): Result<List<RemoteDeviceRecord>> {
+    val res = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevicesResult() }
+    res.onSuccess { devs ->
+        ServerState.updateRemote { state ->
+            val merged = RemoteDeviceSelector.mergeAuthorizedDevices(
+                existing = state.devices,
+                fresh = devs,
+                filterRole = RemoteRole.MANAGED
+            )
+            state.copy(devices = merged)
+        }
+        RemoteSessionService.activeInstance?.refreshOnlinePeers()
+    }.onFailure { err ->
+        ServerState.updateRemote {
+            it.copy(errorMessage = err.message ?: "Unable to sync saved child devices from Firebase.")
+        }
+    }
+    return res
+}
 private val BrandAmber = Color(0xFFF59F00)
 private val SoftBgLight = Color(0xFFF5F7FB)
 
@@ -174,6 +198,7 @@ fun AirLinkApp(
     var showCloudSetupModal by remember { mutableStateOf(false) }
     var showUpdateModal by remember { mutableStateOf(false) }
     var pendingChildPairPrompt by remember { mutableStateOf(false) }
+    var pendingChooserTool by remember { mutableStateOf<Pair<Int, String?>?>(null) }
 
     // Refresh permissions & cloud peers every time the user returns to the app
     val lifecycleOwner = context as? LifecycleOwner
@@ -182,12 +207,7 @@ fun AirLinkApp(
             if (event == Lifecycle.Event.ON_RESUME) {
                 permRefreshTick++
                 if (remote.isSignedIn && remote.role == RemoteRole.CONTROLLER) {
-                    scope.launch {
-                        val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-                            .filter { it.role == RemoteRole.MANAGED.wireValue }
-                        ServerState.updateRemote { it.copy(devices = devs) }
-                        RemoteSessionService.activeInstance?.refreshOnlinePeers()
-                    }
+                    scope.launch { syncManagedDevicesFromCloud(registryRepo) }
                 }
             }
         }
@@ -224,10 +244,16 @@ fun AirLinkApp(
         }
         RemoteSessionService.onScreenShareConsentApproved = onRequestRemoteScreenShare
         if (signedIn) {
+            val regRes = withContext(Dispatchers.IO) {
+                registryRepo.registerCurrentDevice(resolvedRole, explicitRestore = false)
+            }
+            regRes.onFailure { err ->
+                ServerState.updateRemote {
+                    it.copy(errorMessage = "Device registration sync failed: ${err.message ?: "Check Firebase & network"}")
+                }
+            }
             if (resolvedRole == RemoteRole.CONTROLLER) {
-                val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-                    .filter { it.role == RemoteRole.MANAGED.wireValue }
-                ServerState.updateRemote { it.copy(devices = devs) }
+                syncManagedDevicesFromCloud(registryRepo)
             }
             if (savedWss.isNotBlank()) {
                 runCatching {
@@ -240,7 +266,7 @@ fun AirLinkApp(
         }
     }
 
-    // Helper: Connect automatically to primary child phone or prompt user
+    // Helper: Connect automatically when a single/selected child is known, or prompt user when multiple exist
     fun connectOrOpenChild(toolIndex: Int, autoActionOp: String? = null) {
         if (isRemoteConnected) {
             autoActionOp?.let { RemoteSessionService.activeInstance?.sendControlCommand(it) }
@@ -248,21 +274,74 @@ fun AirLinkApp(
             showControllerOverlay = true
             return
         }
-        val children = remote.devices.filter { it.role == RemoteRole.MANAGED.wireValue }
-        val target = children.firstOrNull { it.isOnline } ?: children.firstOrNull()
-        if (target == null) {
-            pendingChildPairPrompt = true
-            return
-        }
-        if (!remote.isStandbyActive) {
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+        when (
+            val sel = RemoteDeviceSelector.selectChildForAction(
+                devices = remote.devices,
+                selectedDeviceId = remote.selectedDeviceId,
+                connectedPeerId = remote.connectedPeerId
             )
+        ) {
+            RemoteDeviceSelector.ChildSelectionResult.NoChildLinked -> {
+                pendingChildPairPrompt = true
+            }
+            is RemoteDeviceSelector.ChildSelectionResult.RequireChooser -> {
+                pendingChooserTool = toolIndex to autoActionOp
+            }
+            is RemoteDeviceSelector.ChildSelectionResult.Selected -> {
+                val target = sel.device
+                ServerState.updateRemote { it.copy(selectedDeviceId = target.deviceId) }
+                if (!remote.isStandbyActive) {
+                    ContextCompat.startForegroundService(
+                        context,
+                        Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+                    )
+                }
+                RemoteSessionService.activeInstance?.initiateRemoteConnection(target.deviceId)
+                activeControllerTool = toolIndex
+                showControllerOverlay = true
+            }
         }
-        RemoteSessionService.activeInstance?.initiateRemoteConnection(target.deviceId)
-        activeControllerTool = toolIndex
-        showControllerOverlay = true
+    }
+
+    pendingChooserTool?.let { (toolIdx, _) ->
+        val children = remote.devices.filter { !it.revoked && it.role == RemoteRole.MANAGED.wireValue }
+        AlertDialog(
+            onDismissRequest = { pendingChooserTool = null },
+            title = { Text("Select Child Phone") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Multiple Child devices are saved under ${remote.userEmail.ifBlank { "this account" }}. Select which device to control:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    children.forEach { child ->
+                        val statusLabel = RemoteDeviceSelector.formatLastSeenLabel(child.lastSeenAtMs, child.isOnline)
+                        Button(
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                pendingChooserTool = null
+                                ServerState.updateRemote { it.copy(selectedDeviceId = child.deviceId) }
+                                if (!remote.isStandbyActive) {
+                                    ContextCompat.startForegroundService(
+                                        context,
+                                        Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+                                    )
+                                }
+                                RemoteSessionService.activeInstance?.initiateRemoteConnection(child.deviceId)
+                                activeControllerTool = toolIdx
+                                showControllerOverlay = true
+                            }
+                        ) {
+                            Text("${child.deviceName} · $statusLabel", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingChooserTool = null }) { Text("Cancel") }
+            }
+        )
     }
 
     // Visual Assistance Guidance Prompt
@@ -312,10 +391,7 @@ fun AirLinkApp(
                     onClick = {
                         pendingChildPairPrompt = false
                         scope.launch {
-                            val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-                                .filter { it.role == RemoteRole.MANAGED.wireValue }
-                            ServerState.updateRemote { it.copy(devices = devs) }
-                            RemoteSessionService.activeInstance?.refreshOnlinePeers()
+                            syncManagedDevicesFromCloud(registryRepo)
                         }
                     }
                 ) { Text("Refresh Child Devices") }
@@ -521,6 +597,7 @@ fun AirLinkApp(
                             registryRepo = registryRepo,
                             onOpenPairingCode = { showPairingCodeModal = true },
                             onConnectChild = { childId ->
+                                ServerState.updateRemote { it.copy(selectedDeviceId = childId) }
                                 if (!remote.isStandbyActive) {
                                     ContextCompat.startForegroundService(
                                         context,
@@ -678,13 +755,18 @@ private fun AuthOnboardingScreen(
                                     errorMessage = ""
                                 )
                             }
-                            registryRepo.registerCurrentDevice(chosenRole, explicitRestore = true)
+                            val regRes = withContext(Dispatchers.IO) {
+                                registryRepo.registerCurrentDevice(chosenRole, explicitRestore = true)
+                            }
+                            regRes.onFailure { err ->
+                                ServerState.updateRemote {
+                                    it.copy(
+                                        errorMessage = "Signed in, but cloud device registration failed: ${err.message ?: "Check Firebase setup"}"
+                                    )
+                                }
+                            }
                             if (chosenRole == RemoteRole.CONTROLLER) {
-                                val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-                                    .filter { it.role == RemoteRole.MANAGED.wireValue }
-                                ServerState.updateRemote { it.copy(devices = devs) }
-                            } else {
-                                // Clear any stale pause only when explicitly onboarding? Keep explicit user toggle in ChildSetup.
+                                syncManagedDevicesFromCloud(registryRepo)
                             }
                             val wss = remote.signalingUrl.ifBlank { BuildConfig.REMOTE_SIGNALING_WSS_URL }
                             if (wss.isNotBlank()) {
@@ -877,7 +959,15 @@ private fun ChildProtectedSetupScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Child Phone · Protected", color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                            Text("${Build.MANUFACTURER} ${Build.MODEL}".trim() + " · ${remote.userEmail}", color = Color.White.copy(alpha = 0.88f), style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "${Build.MANUFACTURER} ${Build.MODEL}".trim() +
+                                    " · ${remote.userEmail}" +
+                                    if (remote.localDeviceId.isNotBlank()) " · ID ${remote.localDeviceId.take(10)}" else "",
+                                color = Color.White.copy(alpha = 0.88f),
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         Surface(
                             shape = RoundedCornerShape(999.dp),
@@ -902,6 +992,29 @@ private fun ChildProtectedSetupScreen(
                         color = Color.White.copy(alpha = 0.9f),
                         style = MaterialTheme.typography.bodySmall
                     )
+                }
+            }
+        }
+
+        if (remote.errorMessage.isNotBlank()) {
+            item {
+                Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                    WhiteGroupCard(isDarkMode = isDarkMode) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Cloud Sync Notice", fontWeight = FontWeight.Bold, color = Color(0xFFB91C1C))
+                            Text(remote.errorMessage, style = MaterialTheme.typography.bodySmall)
+                            OutlinedButton(onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    val res = registryRepo.registerCurrentDevice(RemoteRole.MANAGED, explicitRestore = false)
+                                    ServerState.updateRemote { st ->
+                                        st.copy(errorMessage = res.exceptionOrNull()?.message ?: "")
+                                    }
+                                }
+                            }) {
+                                Text("Retry Cloud Registration")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1092,19 +1205,26 @@ private fun ChildProtectedSetupScreen(
                             }
                         }
 
-                        if (childAuth.allowedControllerIds.isNotEmpty()) {
-                            childAuth.allowedControllerIds.forEach { cid ->
+                        val rememberedParents = (childAuth.allowedControllerIds + childAuth.trustedControllerIds)
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                        if (rememberedParents.isNotEmpty()) {
+                            Text("Trusted Parent Controllers", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            rememberedParents.forEach { cid ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(cid, style = MaterialTheme.typography.bodySmall)
+                                    Text(cid, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     TextButton(onClick = {
                                         childAuthStore.toggleAllowedController(cid, false)
-                                        scope.launch(Dispatchers.IO) { registryRepo.registerCurrentDevice(RemoteRole.MANAGED) }
+                                        scope.launch(Dispatchers.IO) {
+                                            registryRepo.registerCurrentDevice(RemoteRole.MANAGED)
+                                        }
                                     }) {
-                                        Text("Remove", color = Color(0xFFB91C1C))
+                                        Text("Revoke", color = Color(0xFFB91C1C))
                                     }
                                 }
                             }
@@ -1177,10 +1297,18 @@ private fun ChildProtectedSetupScreen(
                             RemoteScreenShareService.stopAll(context)
                             context.stopService(Intent(context, RemoteCameraService::class.java))
                             context.startService(Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_STOP })
-                            context.startService(Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_STOP })
                             remotePrefs.edit().remove("device_role").apply()
                             authRepo.signOut()
-                            ServerState.updateRemote { it.copy(isSignedIn = false, uid = "", userEmail = "", devices = emptyList(), isScreenMirrorArmed = false) }
+                            ServerState.updateRemote {
+                                it.copy(
+                                    isSignedIn = false,
+                                    uid = "",
+                                    userEmail = "",
+                                    selectedDeviceId = "",
+                                    devices = emptyList(),
+                                    isScreenMirrorArmed = false
+                                )
+                            }
                         }
                 ) {
                     Box(modifier = Modifier.padding(vertical = 15.dp), contentAlignment = Alignment.Center) {
@@ -1211,18 +1339,25 @@ private fun ParentDeviceHomeTab(
         remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
 
     val managedChildren = remember(remote.devices) {
-        remote.devices.filter { it.role == RemoteRole.MANAGED.wireValue }
+        remote.devices.filter { !it.revoked && it.role == RemoteRole.MANAGED.wireValue }
     }
-    val selectedChild = managedChildren.firstOrNull { it.deviceId == remote.connectedPeerId }
-        ?: managedChildren.firstOrNull { it.isOnline }
-        ?: managedChildren.firstOrNull()
+    val selection = RemoteDeviceSelector.selectChildForAction(
+        devices = remote.devices,
+        selectedDeviceId = remote.selectedDeviceId,
+        connectedPeerId = remote.connectedPeerId
+    )
+    val selectedChild = (selection as? RemoteDeviceSelector.ChildSelectionResult.Selected)?.device
 
-    val headerTitle = selectedChild?.deviceName ?: "No Child Device Linked"
+    val headerTitle = when {
+        selectedChild != null -> selectedChild.deviceName
+        managedChildren.size > 1 -> "${managedChildren.size} Child Phones Saved"
+        else -> "No Child Device Linked"
+    }
     val headerStatus = when {
         isRemoteConnected -> "${remote.phase.label} · ${remote.activeIceCandidateType.ifBlank { "WebRTC Live" }}"
         remote.phase == RemotePhase.NEGOTIATING_WEBRTC -> "Connecting to Child Phone..."
-        selectedChild != null && selectedChild.isOnline -> "Child Phone Online · Tap to Connect"
-        selectedChild != null -> "Child Phone Saved · Tap Connect"
+        selectedChild != null -> RemoteDeviceSelector.formatLastSeenLabel(selectedChild.lastSeenAtMs, selectedChild.isOnline) + " · Tap to Connect"
+        managedChildren.size > 1 -> "Tap header to select target Child phone"
         else -> "Sign in as 'Child Phone' on target device"
     }
 
@@ -1248,12 +1383,17 @@ private fun ParentDeviceHomeTab(
                             colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
                             onClick = {
                                 showDevicePicker = false
+                                ServerState.updateRemote { it.copy(selectedDeviceId = child.deviceId) }
                                 RemoteSessionService.activeInstance?.initiateRemoteConnection(child.deviceId)
                                 onConnectOrOpenTool(0, null)
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("${child.deviceName} (${if (child.isOnline) "Online" else "Offline"})")
+                            Text(
+                                "${child.deviceName} · ${RemoteDeviceSelector.formatLastSeenLabel(child.lastSeenAtMs, child.isOnline)}",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                     OutlinedButton(
@@ -1346,7 +1486,7 @@ private fun ParentDeviceHomeTab(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                if (selectedChild != null) {
+                                if (managedChildren.isNotEmpty()) {
                                     onConnectOrOpenTool(0, null)
                                 } else {
                                     onGoToConnectTab()
@@ -1365,6 +1505,7 @@ private fun ParentDeviceHomeTab(
                                     text = when {
                                         isRemoteConnected -> "Live Cloud Link Active · Open Remote Tools"
                                         selectedChild != null -> "Connect to ${selectedChild.deviceName}"
+                                        managedChildren.size > 1 -> "Choose Child Phone (${managedChildren.size})"
                                         else -> "Link Your Child Phone by Email"
                                     },
                                     color = Color.White,
@@ -1375,6 +1516,7 @@ private fun ParentDeviceHomeTab(
                                     text = when {
                                         isRemoteConnected -> "Camera, Screen Mirror, One-Way Audio & Files Ready"
                                         selectedChild != null -> "1-tap remote control over 4G/5G/Wi-Fi"
+                                        managedChildren.size > 1 -> "Select which child device to open remotely"
                                         else -> "Open Child Phone & Sign In with ${remote.userEmail}"
                                     },
                                     color = Color.White.copy(alpha = 0.85f),
@@ -1452,12 +1594,13 @@ private fun ParentDeviceHomeTab(
                             Text("Child Connection Status", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
                             Text(
                                 when {
+                                    remote.errorMessage.isNotBlank() -> remote.errorMessage
                                     isRemoteConnected -> "Connected to ${selectedChild?.deviceName ?: "Child"}"
-                                    selectedChild?.isOnline == true -> "${selectedChild.deviceName} is online on Cloud"
+                                    selectedChild != null -> "${selectedChild.deviceName} · ${RemoteDeviceSelector.formatLastSeenLabel(selectedChild.lastSeenAtMs, selectedChild.isOnline)}"
                                     else -> "Child phones linked: ${managedChildren.size}"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (remote.errorMessage.isNotBlank()) Color(0xFFB91C1C) else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Box(
@@ -1592,13 +1735,12 @@ private fun ParentConnectTab(
                         ) {
                             Text("My Child Phones (${managedChildren.size})", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                             IconButton(onClick = {
-                                scope.launch {
-                                    val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-                                        .filter { it.role == RemoteRole.MANAGED.wireValue }
-                                    ServerState.updateRemote { it.copy(devices = devs) }
-                                    RemoteSessionService.activeInstance?.refreshOnlinePeers()
-                                }
+                                scope.launch { syncManagedDevicesFromCloud(registryRepo) }
                             }) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
+                        }
+
+                        if (remote.errorMessage.isNotBlank()) {
+                            Text(remote.errorMessage, style = MaterialTheme.typography.bodySmall, color = Color(0xFFB91C1C))
                         }
 
                         if (managedChildren.isEmpty()) {
@@ -1623,8 +1765,7 @@ private fun ParentConnectTab(
                                             Text(
                                                 when {
                                                     isCurrent -> "Connected Live"
-                                                    dev.isOnline -> "Cloud Online"
-                                                    else -> "Cloud Saved"
+                                                    else -> RemoteDeviceSelector.formatLastSeenLabel(dev.lastSeenAtMs, dev.isOnline)
                                                 },
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = if (isCurrent || dev.isOnline) BrandEmerald else MaterialTheme.colorScheme.onSurfaceVariant
@@ -1935,7 +2076,16 @@ private fun ParentProfileTab(
                             context.startService(Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_STOP })
                             remotePrefs.edit().remove("device_role").apply()
                             authRepo.signOut()
-                            ServerState.updateRemote { it.copy(isSignedIn = false, uid = "", userEmail = "", devices = emptyList(), activePairingCode = "") }
+                            ServerState.updateRemote {
+                                it.copy(
+                                    isSignedIn = false,
+                                    uid = "",
+                                    userEmail = "",
+                                    selectedDeviceId = "",
+                                    devices = emptyList(),
+                                    activePairingCode = ""
+                                )
+                            }
                             Toast.makeText(context, "Signed out", Toast.LENGTH_SHORT).show()
                         }
                 ) {

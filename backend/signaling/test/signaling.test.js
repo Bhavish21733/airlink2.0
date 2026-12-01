@@ -758,3 +758,83 @@ test("Hardened device registration, role checks, session state machine, and same
   child2Ws.close();
   parentBlockedWs.close();
 });
+
+test("Same-account child reconnect restores online presence and re-establishes session", async (t) => {
+  const { instance, pairingStore } = makeHarness();
+  const port = await instance.listen(0);
+  t.after(() => instance.close());
+  const wsUrl = `ws://127.0.0.1:${port}`;
+
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "parent-main",
+    deviceName: "Parent Phone",
+    role: "controller",
+    platform: "android",
+    explicitRestore: true
+  });
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "child-main",
+    deviceName: "Child Phone",
+    role: "managed",
+    platform: "android",
+    explicitRestore: true
+  });
+
+  const parent = await openWs(wsUrl);
+  parent.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "parent-main", clientType: "android", role: "controller" }));
+  assert.equal((await parent.nextMessage()).type, "auth-ok");
+
+  let child = await openWs(wsUrl);
+  child.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "child-main", clientType: "android", role: "managed" }));
+  assert.equal((await child.nextMessage()).type, "auth-ok");
+
+  parent.send(JSON.stringify({ type: "list-online-peers" }));
+  let peers = await parent.nextMessage();
+  assert.equal(peers.peers.length, 1);
+  assert.equal(peers.peers[0].deviceId, "child-main");
+
+  // Establish initial session so active peer link tracks disconnect cleanly
+  parent.send(JSON.stringify({ type: "session-request", toDeviceId: "child-main" }));
+  const firstReq = await child.nextMessage();
+  assert.equal(firstReq.type, "session-request");
+  assert.ok(firstReq.sessionId);
+
+  child.send(JSON.stringify({ type: "session-accept", toDeviceId: "parent-main", sessionId: firstReq.sessionId }));
+  const firstAcc = await parent.nextMessage();
+  assert.equal(firstAcc.type, "session-accept");
+  assert.equal(firstAcc.sessionId, firstReq.sessionId);
+
+  // Simulate child disconnect (network drop / app restart) -> parent observes peer-offline
+  child.close();
+  const offlineNotice = await parent.nextMessage();
+  assert.equal(offlineNotice.type, "peer-offline");
+  assert.equal(offlineNotice.deviceId, "child-main");
+
+  // Child reconnects with same permanent deviceId
+  child = await openWs(wsUrl);
+  child.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "child-main", clientType: "android", role: "managed" }));
+  const reauth = await child.nextMessage();
+  assert.equal(reauth.type, "auth-ok");
+
+  parent.send(JSON.stringify({ type: "list-online-peers" }));
+  peers = await parent.nextMessage();
+  assert.equal(peers.peers.length, 1);
+  assert.equal(peers.peers[0].deviceId, "child-main");
+
+  // Fresh session request -> accept works cleanly after reconnect with new sessionId
+  parent.send(JSON.stringify({ type: "session-request", toDeviceId: "child-main" }));
+  const req = await child.nextMessage();
+  assert.equal(req.type, "session-request");
+  assert.ok(req.sessionId);
+  assert.notEqual(req.sessionId, firstReq.sessionId);
+
+  child.send(JSON.stringify({ type: "session-accept", toDeviceId: "parent-main", sessionId: req.sessionId }));
+  const acc = await parent.nextMessage();
+  assert.equal(acc.type, "session-accept");
+  assert.equal(acc.sessionId, req.sessionId);
+
+  parent.close();
+  child.close();
+});

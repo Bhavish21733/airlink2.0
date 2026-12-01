@@ -24,6 +24,7 @@ data class ChildAuthorizationConfig(
     val allowOneWayMic: Boolean = true,
     val allowScreenSharing: Boolean = true,
     val allowedControllerIds: List<String> = emptyList(),
+    val trustedControllerIds: List<String> = emptyList(),
     val restrictToAllowedControllers: Boolean = false,
     val remoteAccessPaused: Boolean = false
 )
@@ -51,7 +52,9 @@ data class RemoteDeviceRecord(
     val role: String,
     val platform: String,
     val ownerUid: String,
-    val isOnline: Boolean = false
+    val isOnline: Boolean = false,
+    val lastSeenAtMs: Long = 0L,
+    val revoked: Boolean = false
 )
 
 data class OnlinePeerInfo(
@@ -113,6 +116,7 @@ data class RemoteUiState(
     val iceTransportMode: IceTransportMode = IceTransportMode.AUTO_ALL,
     val activeIceCandidateType: String = "",
     val connectedPeerId: String = "",
+    val selectedDeviceId: String = "",
     val isRemoteScreenActive: Boolean = false,
     val isScreenMirrorArmed: Boolean = false,
     val screenCaptureMode: ScreenCaptureMode = ScreenCaptureMode.STANDARD,
