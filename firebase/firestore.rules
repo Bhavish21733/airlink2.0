@@ -23,6 +23,7 @@ service cloud.firestore {
         && request.resource.data.role in ['controller', 'managed']
         && request.resource.data.platform in ['android', 'web']
         && (!('revoked' in request.resource.data) || request.resource.data.revoked is bool)
+        && (!('restrictAllowedControllers' in request.resource.data) || request.resource.data.restrictAllowedControllers is bool)
         && (!('allowedControllerIds' in request.resource.data) || request.resource.data.allowedControllerIds is list)
         && (!('revokedControllerIds' in request.resource.data) || request.resource.data.revokedControllerIds is list)
         && request.resource.data.size() <= 24;

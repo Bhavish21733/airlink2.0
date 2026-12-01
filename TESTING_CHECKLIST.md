@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Automated Backend Tests (Local Node.js — Verified 9/9)
+## 1. Automated Backend Tests (Local Node.js — Verified 10/10)
 - [x] `GET /healthz` returns `200 OK`
 - [x] `GET /api/ice-config` enforces auth (`401`) and returns STUN + short-lived HMAC-SHA1 TURN credentials (`turnConfigured`, `turnMode`)
 - [x] `POST /api/pairing/create` generates 8-char single-use, time-limited pairing code

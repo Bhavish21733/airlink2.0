@@ -140,6 +140,8 @@ export function createSignalingServer({
           revokedControllerIds: Array.isArray(body.revokedControllerIds)
             ? body.revokedControllerIds.map(sanitizeId).filter(Boolean)
             : null,
+          restrictAllowedControllers:
+            typeof body.restrictAllowedControllers === "boolean" ? body.restrictAllowedControllers : null,
           explicitRestore: body.explicitRestore === true
         });
         const liveSocket = sessions.get(deviceId);

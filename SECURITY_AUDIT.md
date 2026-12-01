@@ -6,13 +6,13 @@ This audit documents vulnerabilities discovered in baseline commit `61fa18882536
 
 ## 1. Critical Findings Fixed
 
-### F-01 (High): Same-UID `canRelay` Bypass Allowed Unregistered, Revoked, and Same-Role Relay
-- **Baseline issue (`pairingService.js` lines 112–115, 240–243):** `canRelay()` returned `true` unconditionally whenever `peerUid === uid`. Any socket holding an account token could claim an arbitrary unregistered `deviceId`, impersonate a revoked device, or relay `session-request` between two `managed` phones or two `controller` phones.
-- **Fix in `v1.0.28`:** Removed the unconditional return. Even when `peerUid === uid`, `InMemoryPairingStore` and `FirestorePairingStore` now verify:
+### F-01 (High): Same-UID `canRelay` Bypass & Fail-Open Empty Allowlist Bug
+- **Baseline issue (`pairingService.js` lines 112–115, 240–243):** `canRelay()` returned `true` unconditionally whenever `peerUid === uid`. Additionally, `isControllerAllowedByManaged()` failed open when `restrictAllowedControllers === true` and `allowedControllerIds` was empty (`[]`), and `registerDevice()` dropped `restrictAllowedControllers`.
+- **Fix in `v1.0.28`:** Removed the unconditional return and wired `restrictAllowedControllers` across `DeviceRegistryRepository.kt`, `server.js`, `pairingService.js`, and `firestore.rules`. Even when `peerUid === uid`, `InMemoryPairingStore` and `FirestorePairingStore` now verify:
   1. Both `fromDevice` and `toDevice` are actively registered under `users/{uid}/devices/{deviceId}` (`getDevice` non-null).
   2. Neither device has `revoked === true`.
   3. Roles are strictly complementary (`controller` ↔ `managed` via `areRolesCompatible`).
-  4. The managed device's `allowedControllerIds` allowlist / `revokedControllerIds` denylist permits that controller.
+  4. The managed device's `restrictAllowedControllers`, `allowedControllerIds`, and `revokedControllerIds` explicitly permit that controller (failing closed whenever `restrictAllowedControllers === true` and `allowedControllerIds` is empty).
 
 ### F-02 (High): WebSocket Auth Trusted Unverified `msg.role`, `msg.clientType`, and Unregistered `deviceId`
 - **Baseline issue (`server.js`):** WebSocket `"auth"` accepted `role` and `clientType` from the client message without checking the registered device document.

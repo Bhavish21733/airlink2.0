@@ -26,6 +26,7 @@ import com.airlink.transfer.MainActivity
 import com.airlink.transfer.model.ServerState
 import com.airlink.transfer.remote.model.ScreenCaptureMode
 import com.airlink.transfer.remote.rtc.ProjectionLifecycleManager
+import com.airlink.transfer.remote.rtc.ProjectionSessionController
 import com.airlink.transfer.remote.rtc.WebRtcEglProvider
 import org.webrtc.CapturerObserver
 import org.webrtc.SurfaceTextureHelper
@@ -58,7 +59,7 @@ class RemoteScreenShareService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            tearDownAll(reason = "Screen sharing was stopped by Android system.")
+            resetProjectionLifecycle(reason = "Screen sharing was stopped by Android system.")
             stopSelf()
         }
 
@@ -73,7 +74,7 @@ class RemoteScreenShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == ACTION_STOP) {
-            tearDownAll(reason = if (intent == null) "Capture cleared after process restart." else "Screen sharing stopped.")
+            resetProjectionLifecycle(reason = if (intent == null) "Capture cleared after process restart." else "Screen sharing stopped.")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -89,7 +90,7 @@ class RemoteScreenShareService : Service() {
         }
 
         if (resultCode != Activity.RESULT_OK || resultData == null) {
-            tearDownAll(reason = "Screen capture permission was not granted.")
+            resetProjectionLifecycle(reason = "Screen capture permission was not granted.")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -101,7 +102,7 @@ class RemoteScreenShareService : Service() {
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = manager.getMediaProjection(resultCode, resultData)
         if (projection == null) {
-            tearDownAll(reason = "Unable to obtain MediaProjection.")
+            resetProjectionLifecycle(reason = "Unable to obtain MediaProjection.")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -130,80 +131,95 @@ class RemoteScreenShareService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        tearDownAll(reason = "Cleared screen sharing after app task removal.")
+        resetProjectionLifecycle(reason = "Cleared screen sharing after app task removal.")
         stopSelf()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
-        tearDownAll(reason = "Screen sharing service stopped.")
+        resetProjectionLifecycle(reason = "Screen sharing service stopped.")
         super.onDestroy()
     }
 
     private fun startSingleProjectionPipeline(projection: MediaProjection, captureMode: ScreenCaptureMode) {
-        synchronized(captureLock) {
-            tearDownInternalLocked()
-
-            activeService = this
-            activeProjection = projection
-            lifecycleManager.onProjectionGranted(captureMode)
-
-            val helper = SurfaceTextureHelper.create(
-                "AirLinkProjectionCapture",
-                WebRtcEglProvider.eglContext
-            )
-            surfaceTextureHelper = helper
-            projection.registerCallback(projectionCallback, helper.handler)
-
-            val (w, h, density) = computeDisplayMetrics()
-            currentWidth = w
-            currentHeight = h
-            currentDensityDpi = density
-
-            val action = lifecycleManager.acquireCaptureSession()
-            if (action != ProjectionLifecycleManager.AcquireAction.CREATE_SINGLE_VIRTUAL_DISPLAY_AND_ATTACH) {
-                tearDownInternalLocked()
-                stopSelf()
-                return
+        val hardware = object : ProjectionSessionController.CaptureHardwareHandle {
+            override fun hasActiveHardware(): Boolean = synchronized(captureLock) {
+                activeProjection != null && virtualDisplay != null && surfaceTextureHelper != null
             }
 
-            helper.setTextureSize(w, h)
-            val surf = Surface(helper.surfaceTexture)
-            captureSurface = surf
+            override fun createSingleVirtualDisplay(): Boolean = synchronized(captureLock) {
+                activeService = this@RemoteScreenShareService
+                activeProjection = projection
 
-            virtualDisplay = projection.createVirtualDisplay(
-                "AirLinkRemoteScreen",
-                w,
-                h,
-                density,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surf,
-                null,
-                helper.handler
-            )
-
-            helper.startListening(object : VideoSink {
-                override fun onFrame(frame: VideoFrame?) {
-                    if (frame == null) return
-                    val sink = activeSubscriber ?: return
-                    runCatching { sink.onFrameCaptured(frame) }
-                }
-            })
-
-            registerDisplayListenerLocked(helper)
-
-            // Wait for RemoteSessionService to explicitly attach if a session is live; in Mode B continuous,
-            // standby begins armed with VirtualDisplay already created once and waiting with zero CPU encoding.
-            lifecycleManager.onRemoteStreamStopped()
-
-            clearArmedPrefs(applicationContext)
-            ServerState.updateRemote {
-                it.copy(
-                    isScreenMirrorArmed = true,
-                    screenCaptureMode = captureMode,
-                    errorMessage = ""
+                val helper = SurfaceTextureHelper.create(
+                    "AirLinkProjectionCapture",
+                    WebRtcEglProvider.eglContext
                 )
+                surfaceTextureHelper = helper
+                projection.registerCallback(projectionCallback, helper.handler)
+
+                val (w, h, density) = computeDisplayMetrics()
+                currentWidth = w
+                currentHeight = h
+                currentDensityDpi = density
+
+                helper.setTextureSize(w, h)
+                val surf = Surface(helper.surfaceTexture)
+                captureSurface = surf
+
+                val vd = projection.createVirtualDisplay(
+                    "AirLinkRemoteScreen",
+                    w,
+                    h,
+                    density,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    surf,
+                    null,
+                    helper.handler
+                )
+                virtualDisplay = vd
+                if (vd == null) {
+                    return@synchronized false
+                }
+
+                helper.startListening(object : VideoSink {
+                    override fun onFrame(frame: VideoFrame?) {
+                        if (frame == null) return
+                        val sink = activeSubscriber ?: return
+                        runCatching { sink.onFrameCaptured(frame) }
+                    }
+                })
+
+                registerDisplayListenerLocked(helper)
+                true
             }
+
+            override fun attachSubscriber(): Boolean = false
+
+            override fun detachSubscriberHandle() = detachSubscriberMatchingLocked(null)
+
+            override fun releaseAllHardware() = synchronized(captureLock) {
+                tearDownInternalLocked()
+            }
+        }
+
+        val started = sessionController.startProjectionPipeline(
+            captureMode = captureMode,
+            hardware = hardware,
+            prefs = prefsHandle(applicationContext)
+        )
+        if (!started) {
+            resetProjectionLifecycle(reason = "Unable to initialize VirtualDisplay capture.")
+            stopSelf()
+            return
+        }
+
+        ServerState.updateRemote {
+            it.copy(
+                isScreenMirrorArmed = true,
+                screenCaptureMode = captureMode,
+                errorMessage = ""
+            )
         }
 
         RemoteSessionService.onScreenShareServiceStarted(captureMode == ScreenCaptureMode.CONTINUOUS)
@@ -252,51 +268,87 @@ class RemoteScreenShareService : Service() {
         }
     }
 
-    private fun attachSubscriberInternal(observer: CapturerObserver): Boolean {
-        synchronized(captureLock) {
-            if (activeProjection == null || virtualDisplay == null || surfaceTextureHelper == null) {
-                return false
-            }
-            val action = lifecycleManager.acquireCaptureSession()
-            if (action == ProjectionLifecycleManager.AcquireAction.REQUIRE_CONSENT) {
-                return false
-            }
-            activeSubscriber?.let { prev ->
-                if (prev !== observer) {
-                    runCatching { prev.onCapturerStopped() }
-                }
-            }
-            activeSubscriber = observer
-            runCatching { observer.onCapturerStarted(true) }
-            return true
+    private fun detachSubscriberMatchingLocked(observer: CapturerObserver?) = synchronized(captureLock) {
+        val current = activeSubscriber
+        if (observer == null || current === observer) {
+            activeSubscriber = null
+            runCatching { current?.onCapturerStopped() }
         }
     }
 
-    private fun detachSubscriberInternal(observer: CapturerObserver?, endRemoteView: Boolean) {
-        val shouldStopService: Boolean
-        synchronized(captureLock) {
-            val current = activeSubscriber
-            if (observer == null || current === observer) {
-                activeSubscriber = null
-                runCatching { current?.onCapturerStopped() }
+    private fun hardwareHandleFor(observer: CapturerObserver? = null) =
+        object : ProjectionSessionController.CaptureHardwareHandle {
+            override fun hasActiveHardware(): Boolean = synchronized(captureLock) {
+                activeProjection != null && virtualDisplay != null && surfaceTextureHelper != null
             }
-            shouldStopService = if (endRemoteView) {
-                lifecycleManager.onRemoteStreamStopped() == ProjectionLifecycleManager.StopAction.FULL_TEARDOWN
-            } else {
-                false
+
+            override fun createSingleVirtualDisplay(): Boolean = false
+
+            override fun attachSubscriber(): Boolean {
+                val targetObserver = observer ?: return false
+                synchronized(captureLock) {
+                    if (activeProjection == null || virtualDisplay == null || surfaceTextureHelper == null) {
+                        return false
+                    }
+                    activeSubscriber?.let { prev ->
+                        if (prev !== targetObserver) {
+                            runCatching { prev.onCapturerStopped() }
+                        }
+                    }
+                    activeSubscriber = targetObserver
+                    runCatching { targetObserver.onCapturerStarted(true) }
+                    return true
+                }
+            }
+
+            override fun detachSubscriberHandle() = detachSubscriberMatchingLocked(observer)
+
+            override fun releaseAllHardware() = synchronized(captureLock) {
+                tearDownInternalLocked()
             }
         }
-        if (shouldStopService) {
-            tearDownAll(reason = "Standard screen-sharing session ended.")
+
+    private fun attachSubscriberInternal(observer: CapturerObserver): Boolean {
+        val attached = sessionController.attachSubscriber(
+            hardware = hardwareHandleFor(observer),
+            prefs = prefsHandle(applicationContext)
+        )
+        if (!attached) {
+            ServerState.updateRemote {
+                it.copy(
+                    isScreenMirrorArmed = false,
+                    isRemoteScreenActive = false,
+                    screenCaptureMode = ScreenCaptureMode.STANDARD
+                )
+            }
+        }
+        return attached
+    }
+
+    private fun detachSubscriberInternal(observer: CapturerObserver?, endRemoteView: Boolean) {
+        val stopAction = sessionController.detachSubscriber(
+            endRemoteView = endRemoteView,
+            hardware = hardwareHandleFor(observer),
+            prefs = prefsHandle(applicationContext)
+        )
+        if (stopAction == ProjectionLifecycleManager.StopAction.FULL_TEARDOWN) {
+            ServerState.updateRemote {
+                it.copy(
+                    isScreenMirrorArmed = false,
+                    isRemoteScreenActive = false,
+                    screenCaptureMode = ScreenCaptureMode.STANDARD,
+                    statusMessage = "Standard screen-sharing session ended."
+                )
+            }
             stopSelf()
         }
     }
 
-    private fun tearDownAll(reason: String) {
-        synchronized(captureLock) {
-            tearDownInternalLocked()
-        }
-        clearArmedPrefs(applicationContext)
+    private fun resetProjectionLifecycle(reason: String) {
+        sessionController.resetProjectionLifecycle(
+            hardware = hardwareHandleFor(),
+            prefs = prefsHandle(applicationContext)
+        )
         ServerState.updateRemote {
             it.copy(
                 isScreenMirrorArmed = false,
@@ -334,7 +386,6 @@ class RemoteScreenShareService : Service() {
         runCatching { surfaceTextureHelper?.dispose() }
         surfaceTextureHelper = null
 
-        lifecycleManager.onOwnerStopOrRevokedOrProcessReset()
         if (activeService === this) {
             activeService = null
         }
@@ -428,6 +479,7 @@ class RemoteScreenShareService : Service() {
         const val ACTION_STOP = "com.airlink.transfer.remote.STOP_SCREEN_SHARE"
 
         private val lifecycleManager = ProjectionLifecycleManager()
+        private val sessionController = ProjectionSessionController(lifecycleManager)
 
         @Volatile
         private var activeService: RemoteScreenShareService? = null
@@ -439,9 +491,44 @@ class RemoteScreenShareService : Service() {
         @Volatile
         private var activeSubscriber: CapturerObserver? = null
 
+        private fun prefsHandle(context: Context) = object : ProjectionSessionController.PrefsHandle {
+            override fun clearArmedKeys() {
+                context.getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .remove("screen_mirror_armed")
+                    .remove("continuous_screen_armed")
+                    .apply()
+            }
+        }
+
+        private fun activeOrIdleHardwareHandle(): ProjectionSessionController.CaptureHardwareHandle {
+            val svc = activeService
+            if (svc != null) {
+                return svc.hardwareHandleFor()
+            }
+            return object : ProjectionSessionController.CaptureHardwareHandle {
+                override fun hasActiveHardware(): Boolean = false
+                override fun createSingleVirtualDisplay(): Boolean = false
+                override fun attachSubscriber(): Boolean = false
+                override fun detachSubscriberHandle() {
+                    val prev = activeSubscriber
+                    activeSubscriber = null
+                    runCatching { prev?.onCapturerStopped() }
+                }
+                override fun releaseAllHardware() {
+                    detachSubscriberHandle()
+                    runCatching { activeProjection?.stop() }
+                    activeProjection = null
+                }
+            }
+        }
+
         fun isCaptureReady(): Boolean {
             val s = activeService ?: return false
-            return activeProjection != null && s.virtualDisplay != null
+            return synchronized(s.captureLock) {
+                activeProjection != null && s.virtualDisplay != null && s.surfaceTextureHelper != null &&
+                    lifecycleManager.snapshot().hasProjection
+            }
         }
 
         fun currentMode(): ScreenCaptureMode? = lifecycleManager.snapshot().mode
@@ -481,28 +568,52 @@ class RemoteScreenShareService : Service() {
         }
 
         fun stopAll(context: Context) {
-            clearArmedPrefs(context)
+            val svc = activeService
+            if (svc != null) {
+                svc.resetProjectionLifecycle("Screen sharing stopped.")
+            } else {
+                sessionController.resetProjectionLifecycle(
+                    hardware = activeOrIdleHardwareHandle(),
+                    prefs = prefsHandle(context)
+                )
+                ServerState.updateRemote {
+                    it.copy(
+                        isScreenMirrorArmed = false,
+                        isRemoteScreenActive = false,
+                        screenCaptureMode = ScreenCaptureMode.STANDARD
+                    )
+                }
+            }
             val stopIntent = Intent(context, RemoteScreenShareService::class.java).apply {
                 action = ACTION_STOP
             }
             runCatching { context.stopService(stopIntent) }
-            activeService?.tearDownAll("Screen sharing stopped.")
         }
 
-        fun clearArmedPrefs(context: Context) {
-            // Never persist armed screen-share state across process death or device reboot.
-            context.getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
-                .edit()
-                .remove("screen_mirror_armed")
-                .remove("continuous_screen_armed")
-                .apply()
-            lifecycleManager.onOwnerStopOrRevokedOrProcessReset()
-            ServerState.updateRemote {
-                it.copy(
-                    isScreenMirrorArmed = false,
-                    isRemoteScreenActive = false,
-                    screenCaptureMode = ScreenCaptureMode.STANDARD
-                )
+        /**
+         * Removes stale persisted armed flags only without disrupting any active in-process projection.
+         */
+        fun clearPersistedArmedPreferences(context: Context) {
+            sessionController.clearPersistedArmedPreferences(prefsHandle(context))
+        }
+
+        /**
+         * Called on service initialization or boot/worker startup: always clears persisted armed prefs,
+         * but only resets in-memory lifecycle state when no live MediaProjection hardware exists in-process.
+         */
+        fun reconcileProcessState(context: Context) {
+            val outcome = sessionController.reconcileProcessState(
+                hardware = activeOrIdleHardwareHandle(),
+                prefs = prefsHandle(context)
+            )
+            if (outcome == ProjectionSessionController.ProcessReconcileOutcome.RESET_STALE_STATE) {
+                ServerState.updateRemote {
+                    it.copy(
+                        isScreenMirrorArmed = false,
+                        isRemoteScreenActive = false,
+                        screenCaptureMode = ScreenCaptureMode.STANDARD
+                    )
+                }
             }
         }
     }

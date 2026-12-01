@@ -10,7 +10,8 @@
 1. **MediaProjection Single-`VirtualDisplay` Architecture (`RemoteScreenShareService.kt`, `ProjectionLifecycleManager.kt`):**
    - Corrected the prior `ReusableProjectionCapturer` lifecycle defect where `VirtualDisplay` could be released and recreated repeatedly on the same `MediaProjection` token (which fails on Android 14–16).
    - Now creates strictly **one** `VirtualDisplay` and one `SurfaceTextureHelper` per `MediaProjection` inside `RemoteScreenShareService`, registers `MediaProjection.Callback`, handles `DisplayManager.DisplayListener` / `onCapturedContentResize` via `resize()`, and separates capture ownership from WebRTC track subscription (`attachSubscriber` / `detachSubscriber`).
-   - Supports **Mode A (`STANDARD`)** (1 session per consent, `stopIfStandardMode()` tears down on stop/disconnect) and **Mode B (`CONTINUOUS`)** (owner-armed from visible AirLink activity, single `VirtualDisplay` persists across transient disconnect / `RemoteSessionService` teardown, cleared on explicit Stop, `MediaProjection.Callback.onStop()`, `onTaskRemoved`, revocation, Sign Out, or reboot).
+   - Enforced `clearPersistedArmedPreferences()` vs `resetProjectionLifecycle()` + `reconcileProcessState()` inside `RemoteScreenShareService` & `ProjectionSessionController`, ensuring live Mode B captures are never wiped during pipeline setup or transient `RemoteSessionService.onCreate()` restarts.
+   - Added end-to-end `ProjectionSessionController` integration tests (`ProjectionLifecycleTest.kt`) covering Mode A full teardown and Mode B `DETACH_SUBSCRIBER_KEEP_DISPLAY` -> `reconcileProcessState` -> `REUSE_EXISTING_VIRTUAL_DISPLAY` -> `createVirtualDisplayCount == 1` -> explicit stop / revocation -> post-process reset.
 
 2. **WebRTC Negotiation & Track Serialization (`NegotiationController.kt`, `WebRtcPeerManager.kt`, `WebRtcEglProvider.kt`):**
    - Serialized SDP renegotiation with `negotiationLock` (`Coroutine` Mutex / single-thread executor alignment) and explicit `makingOffer` + `polite` Perfect Negotiation glare handling in both Android (`NegotiationController.kt`) and Web (`remote-web/remote.js`).
@@ -33,7 +34,7 @@
 
 | Check / Suite | Command / Runner | Result | Scope Covered |
 | :--- | :--- | :--- | :--- |
-| **Backend Signaling, Security & Reconnect Suite** | `node --test test/signaling.test.js` | **Passed (9/9)** | HMAC TURN, `/api/ice-config` `401`/config, pairing TTL/reuse/429, WS auth timeout/`4403`, cross-UID block, Android & Web relay, revocation kill switch, same-UID registration/revocation/session state machine, same-account disconnect & reconnect recovery |
+| **Backend Signaling, Security & Reconnect Suite** | `npm test` (`node --test test/*.test.js`) | **Passed (10/10)** | HMAC TURN, `/api/ice-config` `401`/config, pairing TTL/reuse/429, WS auth timeout/`4403`, cross-UID block, Android & Web relay, revocation kill switch, same-UID registration/revocation/session state machine, fail-closed `restrictAllowedControllers` empty allowlist, same-account disconnect & reconnect recovery |
 | **Web Remote Client Syntax** | `node --check ../../remote-web/remote.js` | **Passed** | Clean syntax across WebRTC glare guard, `sessionId` binding, and jittered reconnect |
 | **Android JVM Unit Tests** | CI `testSideloadDebugUnitTest`, `testPlayDebugUnitTest` | **Passed** (Run #33 baseline; expanded `SecurityAndPolicyTest` queued for next CI run) | `ProjectionLifecycleTest`, `NegotiationControllerTest`, `FileTransferCoordinatorTest`, `SecurityAndPolicyTest`, `LocalConnectionCodeTest`, `NotificationPrivacyFilterTest`, `RemoteProtocolTest` |
 

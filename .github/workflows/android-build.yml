@@ -43,7 +43,56 @@ jobs:
         with:
           gradle-version: 8.13
 
-      - name: Restore Consistent CI Sideload Test Keystore
+      - name: Configure Persistent Play Upload & Sideload Secrets (Strictly Separated)
+        shell: bash
+        env:
+          PLAY_UPLOAD_KEYSTORE_BASE64: ${{ secrets.PLAY_UPLOAD_KEYSTORE_BASE64 }}
+          PLAY_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.PLAY_UPLOAD_KEYSTORE_PASSWORD }}
+          PLAY_UPLOAD_KEY_ALIAS: ${{ secrets.PLAY_UPLOAD_KEY_ALIAS }}
+          PLAY_UPLOAD_KEY_PASSWORD: ${{ secrets.PLAY_UPLOAD_KEY_PASSWORD }}
+          SIDELOAD_KEYSTORE_BASE64: ${{ secrets.SIDELOAD_KEYSTORE_BASE64 }}
+          SIDELOAD_KEYSTORE_PASSWORD: ${{ secrets.SIDELOAD_KEYSTORE_PASSWORD }}
+          SIDELOAD_KEY_ALIAS: ${{ secrets.SIDELOAD_KEY_ALIAS }}
+          SIDELOAD_KEY_PASSWORD: ${{ secrets.SIDELOAD_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -n "$PLAY_UPLOAD_KEYSTORE_BASE64" ] && [ -n "$PLAY_UPLOAD_KEYSTORE_PASSWORD" ] && [ -n "$PLAY_UPLOAD_KEY_ALIAS" ] && [ -n "$PLAY_UPLOAD_KEY_PASSWORD" ]; then
+            PLAY_KS="$RUNNER_TEMP/airlink-play-upload.jks"
+            printf '%s' "$PLAY_UPLOAD_KEYSTORE_BASE64" | base64 -d > "$PLAY_KS"
+            chmod 600 "$PLAY_KS"
+            {
+              echo "PLAY_UPLOAD_CONFIGURED=true"
+              echo "PLAY_KEYSTORE_PATH=$PLAY_KS"
+              echo "PLAY_KEYSTORE_PASSWORD=$PLAY_UPLOAD_KEYSTORE_PASSWORD"
+              echo "PLAY_KEY_ALIAS=$PLAY_UPLOAD_KEY_ALIAS"
+              echo "PLAY_KEY_PASSWORD=$PLAY_UPLOAD_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "Play upload keystore configured from protected GitHub Secrets."
+          else
+            echo "PLAY_UPLOAD_CONFIGURED=false" >> "$GITHUB_ENV"
+            echo "::warning title=PlayUploadKeyMissing::PLAY_UPLOAD_KEYSTORE_* GitHub Secrets are not set; playRelease AAB will remain unsigned and NOT Play Console-ready (temporary QA keys are never reused for Play)."
+          fi
+
+          if [ -n "$SIDELOAD_KEYSTORE_BASE64" ] && [ -n "$SIDELOAD_KEYSTORE_PASSWORD" ] && [ -n "$SIDELOAD_KEY_ALIAS" ] && [ -n "$SIDELOAD_KEY_PASSWORD" ]; then
+            SL_KS="$RUNNER_TEMP/airlink-sideload-release.jks"
+            printf '%s' "$SIDELOAD_KEYSTORE_BASE64" | base64 -d > "$SL_KS"
+            chmod 600 "$SL_KS"
+            {
+              echo "SIDELOAD_SIGNING_MODE=persistent-secret"
+              echo "SIDELOAD_KEYSTORE_PATH=$SL_KS"
+              echo "SIDELOAD_KEYSTORE_PASSWORD=$SIDELOAD_KEYSTORE_PASSWORD"
+              echo "SIDELOAD_KEY_ALIAS=$SIDELOAD_KEY_ALIAS"
+              echo "SIDELOAD_KEY_PASSWORD=$SIDELOAD_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "Sideload release keystore configured from persistent GitHub Secrets."
+          else
+            echo "SIDELOAD_SIGNING_MODE=ephemeral-qa-fallback" >> "$GITHUB_ENV"
+            echo "::warning title=SideloadSigningMode::SIDELOAD_KEYSTORE_* GitHub Secrets are not set; falling back to temporary QA cert (CI cache expires after 7 days idle — configure SIDELOAD_KEYSTORE_* secrets for permanent in-place sideload updates)."
+          fi
+
+      - name: Restore QA Sideload Test Keystore (Fallback Only When Persistent Secret Unset)
+        if: env.SIDELOAD_SIGNING_MODE != 'persistent-secret'
         uses: actions/cache@v4
         with:
           path: /tmp/airlink-sideload-ks
@@ -59,8 +108,8 @@ jobs:
         run: |
           set -euo pipefail
           cd backend/signaling
-          npm ci --omit=dev
-          node --test test/signaling.test.js
+          npm ci
+          npm test
           node --check ../../remote-web/remote.js
 
       - name: Run Unit Tests, Lint & Build Play + Sideload Debug Variants
@@ -164,28 +213,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p /tmp/airlink-sideload-ks
-          KS_FILE="/tmp/airlink-sideload-ks/sideload-dev.jks"
-          PASS_FILE="/tmp/airlink-sideload-ks/pass.txt"
-          if [ ! -f "$KS_FILE" ] || [ ! -f "$PASS_FILE" ]; then
-            PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-            printf '%s' "$PW" > "$PASS_FILE"
-            rm -f "$KS_FILE"
-            keytool -genkeypair -v \
-              -keystore "$KS_FILE" \
-              -storepass "$PW" \
-              -alias airlink_sideload \
-              -keypass "$PW" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=AirLink Sideload QA, OU=Engineering, O=AirLink, L=Bengaluru, S=KA, C=IN"
+          if [ "${SIDELOAD_SIGNING_MODE:-ephemeral-qa-fallback}" != "persistent-secret" ]; then
+            mkdir -p /tmp/airlink-sideload-ks
+            KS_FILE="/tmp/airlink-sideload-ks/sideload-dev.jks"
+            PASS_FILE="/tmp/airlink-sideload-ks/pass.txt"
+            if [ ! -f "$KS_FILE" ] || [ ! -f "$PASS_FILE" ]; then
+              PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+              printf '%s' "$PW" > "$PASS_FILE"
+              rm -f "$KS_FILE"
+              keytool -genkeypair -v \
+                -keystore "$KS_FILE" \
+                -storepass "$PW" \
+                -alias airlink_sideload \
+                -keypass "$PW" \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=AirLink Sideload QA, OU=Engineering, O=AirLink, L=Bengaluru, S=KA, C=IN"
+            fi
+            PW="$(cat "$PASS_FILE")"
+            export SIDELOAD_KEYSTORE_PATH="$KS_FILE"
+            export SIDELOAD_KEYSTORE_PASSWORD="$PW"
+            export SIDELOAD_KEY_ALIAS="airlink_sideload"
+            export SIDELOAD_KEY_PASSWORD="$PW"
           fi
-          PW="$(cat "$PASS_FILE")"
-          export AIRLINK_KEYSTORE_PATH="$KS_FILE"
-          export AIRLINK_KEYSTORE_PASSWORD="$PW"
-          export AIRLINK_KEY_ALIAS="airlink_sideload"
-          export AIRLINK_KEY_PASSWORD="$PW"
           if ! gradle assembleSideloadRelease --no-daemon --console=plain 2>&1 | tee sideload_release.log; then
             tail_txt="$(tail -n 80 sideload_release.log)"
             esc="${tail_txt//%/%25}"
@@ -219,10 +270,11 @@ jobs:
           "$AAPT2" dump xmltree "$SIDELOAD_DBG_APK" --file AndroidManifest.xml > manifest_audit/sideload_debug_apk_manifest_tree.txt
           "$AAPT2" dump permissions "$PLAY_APK" > manifest_audit/play_apk_permissions.txt
           "$AAPT2" dump xmltree "$PLAY_APK" --file AndroidManifest.xml > manifest_audit/play_apk_manifest_tree.txt
-          "$APKSIGNER" verify --verbose "$SIDELOAD_REL_APK" > manifest_audit/sideload_release_apksigner.txt 2>&1
+          "$APKSIGNER" verify --verbose --print-certs "$SIDELOAD_REL_APK" > manifest_audit/sideload_release_apksigner.txt 2>&1
+          jarsigner -verify -verbose -certs "$PLAY_RELEASE_AAB" > manifest_audit/play_release_aab_jarsigner.txt 2>&1 || true
 
           python3 - <<'PY'
-          import hashlib, pathlib, sys, zipfile
+          import hashlib, os, pathlib, sys, zipfile
 
           def sha256(path):
               h = hashlib.sha256()
@@ -235,6 +287,26 @@ jobs:
           sideload_dbg = "app/build/outputs/apk/sideload/debug/app-sideload-debug.apk"
           play_apk = "app/build/outputs/apk/play/debug/app-play-debug.apk"
           play_aab = "app/build/outputs/bundle/playRelease/app-play-release.aab"
+          play_jarsigner = pathlib.Path("manifest_audit/play_release_aab_jarsigner.txt").read_text(errors="replace")
+          play_configured = os.environ.get("PLAY_UPLOAD_CONFIGURED", "false") == "true"
+
+          if "CN=AirLink Sideload QA" in play_jarsigner:
+              print("::error title=PlaySigningAuditFailed::Play Release AAB must NEVER be signed with temporary Sideload QA certificate!")
+              sys.exit(1)
+
+          if play_configured:
+              if "jar verified." not in play_jarsigner or "jar is unsigned." in play_jarsigner:
+                  print("::error title=PlaySigningAuditFailed::PLAY_UPLOAD_KEYSTORE_* configured, yet jarsigner failed to verify app-play-release.aab!")
+                  print(play_jarsigner)
+                  sys.exit(1)
+              play_sig_status = "signed-verified-upload-key (Play Console-ready)"
+          else:
+              if "jar is unsigned." not in play_jarsigner:
+                  print("::error title=PlaySigningAuditFailed::Expected unsigned playRelease AAB when PLAY_UPLOAD_KEYSTORE_* secrets are unset.")
+                  print(play_jarsigner)
+                  sys.exit(1)
+              play_sig_status = "UNSIGNED (NOT Play Console-ready; configure PLAY_UPLOAD_KEYSTORE_* GitHub Secrets)"
+              print(f"::warning title=PlayAabUnsigned::{play_sig_status}")
 
           rel_tree = pathlib.Path("manifest_audit/sideload_release_apk_manifest_tree.txt").read_text()
           rel_perms = pathlib.Path("manifest_audit/sideload_release_apk_permissions.txt").read_text()
@@ -311,15 +383,23 @@ jobs:
                   sys.exit(1)
 
           summary = "\n".join([
-              f"sideload_release_apk_sha256={sha256(sideload_rel)} size={pathlib.Path(sideload_rel).stat().st_size}",
+              f"sideload_release_apk_sha256={sha256(sideload_rel)} size={pathlib.Path(sideload_rel).stat().st_size} signing={os.environ.get('SIDELOAD_SIGNING_MODE', 'unknown')}",
               f"sideload_debug_apk_sha256={sha256(sideload_dbg)} size={pathlib.Path(sideload_dbg).stat().st_size}",
               f"play_apk_sha256={sha256(play_apk)} size={pathlib.Path(play_apk).stat().st_size}",
-              f"play_aab_sha256={sha256(play_aab)} size={pathlib.Path(play_aab).stat().st_size}",
+              f"play_aab_sha256={sha256(play_aab)} size={pathlib.Path(play_aab).stat().st_size} signature={play_sig_status}",
               "--- SIDELOAD RELEASE APK PERMISSIONS ---",
               rel_perms.strip(),
               "--- PLAY APK PERMISSIONS ---",
               play_perms.strip(),
           ])
+          play_rel_apks = sorted(pathlib.Path("app/build/outputs/apk/play/release").glob("*.apk"))
+          chk_lines = [
+              f"{sha256(sideload_rel)}  {sideload_rel}",
+              f"{sha256(sideload_dbg)}  {sideload_dbg}",
+              f"{sha256(play_apk)}  {play_apk}",
+              f"{sha256(play_aab)}  {play_aab}",
+          ] + [f"{sha256(str(p))}  {p}" for p in play_rel_apks]
+          pathlib.Path("manifest_audit/checksums.txt").write_text("\n".join(chk_lines) + "\n")
           esc = summary.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
           print(f"::notice title=ManifestAndShaAudit::{esc}")
           PY
@@ -348,6 +428,12 @@ jobs:
           name: ${{ env.ARTIFACT_PREFIX }}-play-release-aab
           path: app/build/outputs/bundle/playRelease/app-play-release.aab
 
+      - name: Upload Play Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}-play-release-apk
+          path: app/build/outputs/apk/play/release/*.apk
+
       - name: Upload Manifest Audit Reports
         uses: actions/upload-artifact@v4
         with:
@@ -371,3 +457,8 @@ jobs:
             --title "AirLink v1.0.${{ github.run_number }}" \
             --notes "Latest AirLink sideload build from commit ${{ github.sha }}" \
             --latest || true
+
+      - name: Cleanup Decoded Keystore Temp Files
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/airlink-play-upload.jks" "$RUNNER_TEMP/airlink-sideload-release.jks"

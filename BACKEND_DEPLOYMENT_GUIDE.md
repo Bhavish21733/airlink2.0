@@ -5,7 +5,7 @@ This guide covers deploying the remote control plane for **AirLink (`v1.0.28`)**
 > **Important Free-Tier & Carrier-NAT Reality:**
 > - **Firebase Spark**, **Render Free**, and **Oracle Cloud Always Free** are suitable for development, testing, and controlled use — they do **not** guarantee 100% uptime or SLA.
 > - **TURN is REQUIRED for strict carrier / symmetric NAT:** Without configuring `TURN_URLS` + `TURN_SHARED_SECRET` (or `STATIC_TURN_*`), `/api/ice-config` honestly reports `turnConfigured: false, turnMode: "stun-only"`, and roughly 20–30% of mobile carrier-to-carrier connections may fail ICE (`ICE failed`) when UDP P2P hole-punching is blocked.
-> - **Note on Verification Status:** Code and unit tests for HMAC-SHA1 TURN credential generation, signaling session security, revocation, and reconnect recovery pass locally (`9/9` in `node --test`); live cross-carrier `coturn` relay throughput has **not** yet been verified in this workspace because it requires deploying the TURN VM and running physical cellular devices.
+> - **Note on Verification Status:** Code and unit tests for HMAC-SHA1 TURN credential generation, signaling session security, allowlist fail-closed logic, revocation, and reconnect recovery pass locally (`10/10` in `npm test`); live cross-carrier `coturn` relay throughput has **not** yet been verified in this workspace because it requires deploying the TURN VM and running physical cellular devices.
 
 ---
 

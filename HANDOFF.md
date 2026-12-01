@@ -81,7 +81,11 @@ Never commit API keys, `google-services.json`, `serviceAccountKey.json`, or rele
 In GitHub repo **Settings -> Secrets and variables -> Actions**:
 - `FIREBASE_WEB_API_KEY` *(required so APKs ship pre-configured for end users)*
 - Optional overrides: `REMOTE_SIGNALING_WSS_URL`, `REMOTE_API_BASE_URL`, `FIREBASE_PROJECT_ID`, `FIREBASE_APP_ID`
-- Optional Play Store release signing secrets: `AIRLINK_KEYSTORE_PATH` / Play keystore setup (or copy `keystore.properties.example`)
+- **Play Upload Signing Secrets (required before Play Console submission):**
+  `PLAY_UPLOAD_KEYSTORE_BASE64`, `PLAY_UPLOAD_KEYSTORE_PASSWORD`, `PLAY_UPLOAD_KEY_ALIAS`, `PLAY_UPLOAD_KEY_PASSWORD`
+- **Persistent Sideload Release Secrets (required for stable in-place sideload updates):**
+  `SIDELOAD_KEYSTORE_BASE64`, `SIDELOAD_KEYSTORE_PASSWORD`, `SIDELOAD_KEY_ALIAS`, `SIDELOAD_KEY_PASSWORD`
+  *(CI falls back to a temporary QA cert ONLY for `sideloadRelease` when `SIDELOAD_KEYSTORE_*` are unset, and never signs Play AABs with QA keys.)*
 
 Every push to `main`:
 1. Runs Gradle unit tests + builds `sideloadDebug`, `playDebug`, `playRelease` AAB, and signed `sideloadRelease` APK.

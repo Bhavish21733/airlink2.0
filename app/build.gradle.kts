@@ -72,21 +72,65 @@ android {
         }
     }
 
-    val ksPath = keystoreProps.getProperty("storeFile") ?: System.getenv("AIRLINK_KEYSTORE_PATH")
-    val ksPass = keystoreProps.getProperty("storePassword") ?: System.getenv("AIRLINK_KEYSTORE_PASSWORD")
-    val ksAlias = keystoreProps.getProperty("keyAlias") ?: System.getenv("AIRLINK_KEY_ALIAS")
-    val ksKeyPass = keystoreProps.getProperty("keyPassword") ?: System.getenv("AIRLINK_KEY_PASSWORD")
+    fun resolveSigning(
+        envPrefix: String,
+        propPrefix: String,
+        allowRootKeystorePropsFallback: Boolean,
+        legacyEnvFallback: Boolean = false
+    ): List<Any>? {
+        val path = System.getenv("${envPrefix}_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+            ?: (if (legacyEnvFallback) System.getenv("AIRLINK_KEYSTORE_PATH")?.takeIf { it.isNotBlank() } else null)
+            ?: keystoreProps.getProperty("${propPrefix}StoreFile")?.takeIf { it.isNotBlank() }
+            ?: if (allowRootKeystorePropsFallback) keystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() } else null
+        val pass = System.getenv("${envPrefix}_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+            ?: (if (legacyEnvFallback) System.getenv("AIRLINK_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() } else null)
+            ?: keystoreProps.getProperty("${propPrefix}StorePassword")?.takeIf { it.isNotBlank() }
+            ?: if (allowRootKeystorePropsFallback) keystoreProps.getProperty("storePassword")?.takeIf { it.isNotBlank() } else null
+        val alias = System.getenv("${envPrefix}_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+            ?: (if (legacyEnvFallback) System.getenv("AIRLINK_KEY_ALIAS")?.takeIf { it.isNotBlank() } else null)
+            ?: keystoreProps.getProperty("${propPrefix}KeyAlias")?.takeIf { it.isNotBlank() }
+            ?: if (allowRootKeystorePropsFallback) keystoreProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() } else null
+        val keyPass = System.getenv("${envPrefix}_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+            ?: (if (legacyEnvFallback) System.getenv("AIRLINK_KEY_PASSWORD")?.takeIf { it.isNotBlank() } else null)
+            ?: keystoreProps.getProperty("${propPrefix}KeyPassword")?.takeIf { it.isNotBlank() }
+            ?: if (allowRootKeystorePropsFallback) keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() } else null
+
+        if (path.isNullOrBlank() || pass.isNullOrBlank() || alias.isNullOrBlank() || keyPass.isNullOrBlank()) {
+            return null
+        }
+        val resolvedFile = file(path)
+        if (!resolvedFile.exists()) return null
+        return listOf(resolvedFile, pass, alias, keyPass)
+    }
+
+    val playSigning = resolveSigning(
+        envPrefix = "PLAY",
+        propPrefix = "play",
+        allowRootKeystorePropsFallback = true,
+        legacyEnvFallback = false
+    )
+    val sideloadSigning = resolveSigning(
+        envPrefix = "SIDELOAD",
+        propPrefix = "sideload",
+        allowRootKeystorePropsFallback = true,
+        legacyEnvFallback = true
+    )
 
     signingConfigs {
-        if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() && !ksAlias.isNullOrBlank() && !ksKeyPass.isNullOrBlank()) {
-            val resolvedFile = file(ksPath)
-            if (resolvedFile.exists()) {
-                create("release") {
-                    storeFile = resolvedFile
-                    storePassword = ksPass
-                    keyAlias = ksAlias
-                    keyPassword = ksKeyPass
-                }
+        if (playSigning != null) {
+            create("playRelease") {
+                storeFile = playSigning[0] as java.io.File
+                storePassword = playSigning[1] as String
+                keyAlias = playSigning[2] as String
+                keyPassword = playSigning[3] as String
+            }
+        }
+        if (sideloadSigning != null) {
+            create("sideloadRelease") {
+                storeFile = sideloadSigning[0] as java.io.File
+                storePassword = sideloadSigning[1] as String
+                keyAlias = sideloadSigning[2] as String
+                keyPassword = sideloadSigning[3] as String
             }
         }
     }
@@ -95,7 +139,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.findByName("release")
+            // Assigned per flavor inside androidComponents so Play Upload and Sideload QA keys stay strictly isolated.
+            signingConfig = null
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -182,4 +227,19 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        when (variant.name) {
+            "playRelease" -> android.signingConfigs.findByName("playRelease")?.let { cfg ->
+                @Suppress("DEPRECATION")
+                variant.signingConfig.setConfig(cfg)
+            }
+            "sideloadRelease" -> android.signingConfigs.findByName("sideloadRelease")?.let { cfg ->
+                @Suppress("DEPRECATION")
+                variant.signingConfig.setConfig(cfg)
+            }
+        }
+    }
 }

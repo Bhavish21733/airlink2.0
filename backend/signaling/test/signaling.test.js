@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { WebSocket } from "ws";
 import { loadConfig } from "../src/config.js";
 import { buildIceConfig } from "../src/turnCredentials.js";
-import { InMemoryPairingStore } from "../src/pairingService.js";
+import { InMemoryPairingStore, isControllerAllowedByManaged } from "../src/pairingService.js";
 import { createSignalingServer } from "../src/server.js";
 
 const TEST_TOKENS = {
@@ -837,4 +837,191 @@ test("Same-account child reconnect restores online presence and re-establishes s
 
   parent.close();
   child.close();
+});
+
+test("Managed device controller restriction handles unrestricted, empty allowlist fail-closed, exact allowlist, and revoked states", async (t) => {
+  // Pure unit checks for isControllerAllowedByManaged across all cases
+  assert.equal(
+    isControllerAllowedByManaged(
+      { role: "managed", revoked: false, restrictAllowedControllers: false, allowedControllerIds: ["other"] },
+      "parent-any"
+    ),
+    true
+  );
+  assert.equal(
+    isControllerAllowedByManaged(
+      { role: "managed", revoked: false, restrictAllowedControllers: true, allowedControllerIds: [] },
+      "parent-any"
+    ),
+    false
+  );
+  assert.equal(
+    isControllerAllowedByManaged(
+      { role: "managed", revoked: false, restrictAllowedControllers: true, allowedControllerIds: ["parent-allowed"] },
+      "parent-allowed"
+    ),
+    true
+  );
+  assert.equal(
+    isControllerAllowedByManaged(
+      { role: "managed", revoked: false, restrictAllowedControllers: true, allowedControllerIds: ["parent-allowed"] },
+      "parent-other"
+    ),
+    false
+  );
+  assert.equal(
+    isControllerAllowedByManaged(
+      {
+        role: "managed",
+        revoked: false,
+        restrictAllowedControllers: false,
+        revokedControllerIds: ["parent-revoked"]
+      },
+      "parent-revoked"
+    ),
+    false
+  );
+  assert.equal(
+    isControllerAllowedByManaged(
+      { role: "managed", revoked: true, restrictAllowedControllers: false, allowedControllerIds: ["parent-allowed"] },
+      "parent-allowed"
+    ),
+    false
+  );
+
+  // Full HTTP + WS integration verification across all cases
+  const { instance, pairingStore } = makeHarness();
+  const port = await instance.listen(0);
+  t.after(() => instance.close());
+  const base = `http://127.0.0.1:${port}`;
+  const wsUrl = `ws://127.0.0.1:${port}`;
+
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "parent-allowed",
+    deviceName: "Parent Allowed",
+    role: "controller",
+    platform: "android",
+    explicitRestore: true
+  });
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "parent-other",
+    deviceName: "Parent Other",
+    role: "controller",
+    platform: "android",
+    explicitRestore: true
+  });
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "child-strict",
+    deviceName: "Child Strict",
+    role: "managed",
+    platform: "android",
+    explicitRestore: true
+  });
+
+  const pAllowed = await openWs(wsUrl);
+  pAllowed.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "parent-allowed", clientType: "android", role: "controller" }));
+  assert.equal((await pAllowed.nextMessage()).type, "auth-ok");
+
+  const pOther = await openWs(wsUrl);
+  pOther.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "parent-other", clientType: "android", role: "controller" }));
+  assert.equal((await pOther.nextMessage()).type, "auth-ok");
+
+  const cStrict = await openWs(wsUrl);
+  cStrict.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "child-strict", clientType: "android", role: "managed" }));
+  assert.equal((await cStrict.nextMessage()).type, "auth-ok");
+
+  // Case 1: restrictAllowedControllers = true with EMPTY allowedControllerIds -> DENY ALL
+  const regEmptyStrict = await fetch(`${base}/api/devices/register`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      deviceId: "child-strict",
+      deviceName: "Child Strict",
+      role: "managed",
+      platform: "android",
+      restrictAllowedControllers: true,
+      allowedControllerIds: []
+    })
+  });
+  assert.equal(regEmptyStrict.status, 200);
+
+  pAllowed.send(JSON.stringify({ type: "session-request", toDeviceId: "child-strict" }));
+  const emptyErr1 = await pAllowed.nextMessage();
+  assert.equal(emptyErr1.type, "error");
+  assert.equal(emptyErr1.code, 4403);
+
+  pOther.send(JSON.stringify({ type: "session-request", toDeviceId: "child-strict" }));
+  const emptyErr2 = await pOther.nextMessage();
+  assert.equal(emptyErr2.type, "error");
+  assert.equal(emptyErr2.code, 4403);
+
+  // Case 2: restrictAllowedControllers = true with matching controller -> allow ONLY parent-allowed
+  await fetch(`${base}/api/devices/register`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      deviceId: "child-strict",
+      deviceName: "Child Strict",
+      role: "managed",
+      platform: "android",
+      restrictAllowedControllers: true,
+      allowedControllerIds: ["parent-allowed"]
+    })
+  });
+
+  pOther.send(JSON.stringify({ type: "session-request", toDeviceId: "child-strict" }));
+  assert.equal((await pOther.nextMessage()).code, 4403);
+
+  pAllowed.send(JSON.stringify({ type: "session-request", toDeviceId: "child-strict" }));
+  const allowedReq = await cStrict.nextMessage();
+  assert.equal(allowedReq.type, "session-request");
+  assert.equal(allowedReq.fromDeviceId, "parent-allowed");
+
+  // Case 3: restrictAllowedControllers = false -> retains same-account default multi-device usability
+  await fetch(`${base}/api/devices/register`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      deviceId: "child-strict",
+      deviceName: "Child Strict",
+      role: "managed",
+      platform: "android",
+      restrictAllowedControllers: false,
+      allowedControllerIds: ["parent-allowed"]
+    })
+  });
+
+  pOther.send(JSON.stringify({ type: "session-request", toDeviceId: "child-strict" }));
+  const unresReq = await cStrict.nextMessage();
+  assert.equal(unresReq.type, "session-request");
+  assert.equal(unresReq.fromDeviceId, "parent-other");
+
+  // Case 4a: Revoked controller -> always denied even when unrestricted
+  await fetch(`${base}/api/pairing/revoke`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({ targetDeviceId: "parent-other" })
+  });
+  assert.equal((await pOther.nextMessage()).type, "session-revoked");
+  assert.equal(
+    await pairingStore.canRelay({ uid: "uid-alice", fromDeviceId: "parent-other", toDeviceId: "child-strict", peerUid: "uid-alice" }),
+    false
+  );
+
+  // Case 4b: Revoked managed device -> always denied for allowed controller too
+  await fetch(`${base}/api/pairing/revoke`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({ targetDeviceId: "child-strict" })
+  });
+  assert.equal((await cStrict.nextMessage()).type, "session-revoked");
+  assert.equal(
+    await pairingStore.canRelay({ uid: "uid-alice", fromDeviceId: "parent-allowed", toDeviceId: "child-strict", peerUid: "uid-alice" }),
+    false
+  );
+
+  pAllowed.close();
 });

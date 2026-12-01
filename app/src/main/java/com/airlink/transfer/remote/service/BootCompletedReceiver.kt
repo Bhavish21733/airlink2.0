@@ -27,7 +27,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
         }
 
         // MediaProjection tokens never survive process death or reboot.
-        RemoteScreenShareService.clearArmedPrefs(context)
+        RemoteScreenShareService.reconcileProcessState(context)
 
         val authRepo = FirebaseAuthRepository(context)
         if (!authRepo.isSignedIn()) return

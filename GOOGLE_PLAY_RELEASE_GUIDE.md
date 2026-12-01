@@ -37,9 +37,12 @@ AirLink uses only scoped, policy-compliant permissions (no `READ_SMS`, no `CALL_
    ```powershell
    keytool -genkeypair -v -keystore airlink-upload.jks -keyalg RSA -keysize 2048 -validity 10000 -alias airlink
    ```
-2. **Configure Signing Locally (Gitignored):**
-   - Copy `keystore.properties.example` to `keystore.properties` and set `storeFile`, `storePassword`, `keyAlias`, `keyPassword`.
-   - Or set environment variables `AIRLINK_KEYSTORE_PATH`, `AIRLINK_KEYSTORE_PASSWORD`, `AIRLINK_KEY_ALIAS`, `AIRLINK_KEY_PASSWORD`.
+2. **Configure Signing Separately for Play vs. Sideload (Gitignored / GitHub Secrets):**
+   - **Local:** Copy `keystore.properties.example` to `keystore.properties` and set `playStoreFile` / `playStorePassword` / `playKeyAlias` / `playKeyPassword` (Play upload key) and `sideloadStoreFile` / `sideloadStorePassword` / `sideloadKeyAlias` / `sideloadKeyPassword` (persistent sideload key).
+   - **GitHub Actions Secrets (Strictly Separated):**
+     - **Play Upload Signing:** `PLAY_UPLOAD_KEYSTORE_BASE64`, `PLAY_UPLOAD_KEYSTORE_PASSWORD`, `PLAY_UPLOAD_KEY_ALIAS`, `PLAY_UPLOAD_KEY_PASSWORD`
+     - **Sideload Signing (for stable in-place APK updates):** `SIDELOAD_KEYSTORE_BASE64`, `SIDELOAD_KEYSTORE_PASSWORD`, `SIDELOAD_KEY_ALIAS`, `SIDELOAD_KEY_PASSWORD`
+     - Never sign Play `.aab` with the temporary sideload QA key; CI verifies `app-play-release.aab` via `jarsigner -verify -verbose -certs` and marks unsigned AABs explicitly as **NOT Play Console-ready**.
 3. **Build Signed Release AAB (`play` flavor):**
    ```bash
    gradle bundlePlayRelease

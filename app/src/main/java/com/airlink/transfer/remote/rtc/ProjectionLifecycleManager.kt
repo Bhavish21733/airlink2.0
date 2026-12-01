@@ -81,6 +81,13 @@ class ProjectionLifecycleManager {
     }
 
     @Synchronized
+    fun markStandbyAwaitingSubscriber() {
+        if (hasProjection && hasVirtualDisplay) {
+            hasSubscriber = false
+        }
+    }
+
+    @Synchronized
     fun onOwnerStopOrRevokedOrProcessReset(): StopAction {
         val hadAnything = hasProjection || hasVirtualDisplay || createVirtualDisplayCount > 0 || mode != null
         resetInternal()
@@ -102,5 +109,116 @@ class ProjectionLifecycleManager {
         hasVirtualDisplay = false
         createVirtualDisplayCount = 0
         hasSubscriber = false
+    }
+}
+
+/**
+ * Coordinates MediaProjection lifecycle transitions alongside preference cleanup and hardware handles.
+ * Ensures preference scrubbing never clears an active VirtualDisplay / MediaProjection, and
+ * full teardown releases hardware and resets ProjectionLifecycleManager exactly once.
+ */
+class ProjectionSessionController(
+    val lifecycleManager: ProjectionLifecycleManager = ProjectionLifecycleManager()
+) {
+    interface PrefsHandle {
+        fun clearArmedKeys()
+    }
+
+    interface CaptureHardwareHandle {
+        fun hasActiveHardware(): Boolean
+        fun createSingleVirtualDisplay(): Boolean
+        fun attachSubscriber(): Boolean
+        fun detachSubscriberHandle()
+        fun releaseAllHardware()
+    }
+
+    enum class ProcessReconcileOutcome {
+        PRESERVED_LIVE_CAPTURE,
+        RESET_STALE_STATE
+    }
+
+    fun clearPersistedArmedPreferences(prefs: PrefsHandle) {
+        prefs.clearArmedKeys()
+    }
+
+    @Synchronized
+    fun resetProjectionLifecycle(
+        hardware: CaptureHardwareHandle,
+        prefs: PrefsHandle
+    ): ProjectionLifecycleManager.StopAction {
+        hardware.releaseAllHardware()
+        clearPersistedArmedPreferences(prefs)
+        return lifecycleManager.onOwnerStopOrRevokedOrProcessReset()
+    }
+
+    @Synchronized
+    fun reconcileProcessState(
+        hardware: CaptureHardwareHandle,
+        prefs: PrefsHandle
+    ): ProcessReconcileOutcome {
+        clearPersistedArmedPreferences(prefs)
+        if (hardware.hasActiveHardware() && lifecycleManager.snapshot().hasProjection) {
+            return ProcessReconcileOutcome.PRESERVED_LIVE_CAPTURE
+        }
+        hardware.releaseAllHardware()
+        lifecycleManager.onOwnerStopOrRevokedOrProcessReset()
+        return ProcessReconcileOutcome.RESET_STALE_STATE
+    }
+
+    @Synchronized
+    fun startProjectionPipeline(
+        captureMode: ScreenCaptureMode,
+        hardware: CaptureHardwareHandle,
+        prefs: PrefsHandle
+    ): Boolean {
+        // Release any previous session once before binding a new MediaProjection.
+        resetProjectionLifecycle(hardware, prefs)
+        lifecycleManager.onProjectionGranted(captureMode)
+        val action = lifecycleManager.acquireCaptureSession()
+        if (action != ProjectionLifecycleManager.AcquireAction.CREATE_SINGLE_VIRTUAL_DISPLAY_AND_ATTACH) {
+            resetProjectionLifecycle(hardware, prefs)
+            return false
+        }
+        if (!hardware.createSingleVirtualDisplay()) {
+            resetProjectionLifecycle(hardware, prefs)
+            return false
+        }
+        // Scrub stale persisted prefs only; keep live ProjectionLifecycleManager state intact.
+        clearPersistedArmedPreferences(prefs)
+        lifecycleManager.markStandbyAwaitingSubscriber()
+        return true
+    }
+
+    @Synchronized
+    fun attachSubscriber(
+        hardware: CaptureHardwareHandle,
+        prefs: PrefsHandle
+    ): Boolean {
+        if (!hardware.hasActiveHardware()) {
+            resetProjectionLifecycle(hardware, prefs)
+            return false
+        }
+        val action = lifecycleManager.acquireCaptureSession()
+        if (action == ProjectionLifecycleManager.AcquireAction.REQUIRE_CONSENT) {
+            return false
+        }
+        return hardware.attachSubscriber()
+    }
+
+    @Synchronized
+    fun detachSubscriber(
+        endRemoteView: Boolean,
+        hardware: CaptureHardwareHandle,
+        prefs: PrefsHandle
+    ): ProjectionLifecycleManager.StopAction {
+        hardware.detachSubscriberHandle()
+        if (!endRemoteView) {
+            return ProjectionLifecycleManager.StopAction.NONE
+        }
+        val stopAction = lifecycleManager.onRemoteStreamStopped()
+        if (stopAction == ProjectionLifecycleManager.StopAction.FULL_TEARDOWN) {
+            resetProjectionLifecycle(hardware, prefs)
+        }
+        return stopAction
     }
 }

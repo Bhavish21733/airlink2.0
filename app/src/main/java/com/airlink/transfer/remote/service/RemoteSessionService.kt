@@ -107,8 +107,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         auditStore = AuditLogStore(applicationContext)
         childAuthStore = ChildAuthorizationStore(applicationContext)
 
-        // Never carry stale armed screen-capture state across process recreation.
-        RemoteScreenShareService.clearArmedPrefs(applicationContext)
+        // Reconcile stale prefs safely without wiping an already-live Mode B capture in this process.
+        RemoteScreenShareService.reconcileProcessState(applicationContext)
         val initialChildAuth = childAuthStore.load()
 
         ServerState.updateRemote {

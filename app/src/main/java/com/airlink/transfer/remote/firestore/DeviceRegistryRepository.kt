@@ -94,6 +94,7 @@ class DeviceRegistryRepository(
                     if (!fcmToken.isNullOrBlank()) put("fcmToken", fcmToken)
                     if (role == RemoteRole.MANAGED) {
                         put("allowedControllerIds", org.json.JSONArray(childAuth.allowedControllerIds))
+                        put("restrictAllowedControllers", childAuth.restrictToAllowedControllers)
                     }
                     put("explicitRestore", explicitRestore)
                 }

@@ -31,16 +31,23 @@ export function areRolesCompatible(roleA, roleB) {
   return (roleA === "controller" && roleB === "managed") || (roleA === "managed" && roleB === "controller");
 }
 
-function isControllerAllowedByManaged(managedDevice, controllerDeviceId) {
-  if (!managedDevice) return false;
+export function isControllerAllowedByManaged(managedDevice, controllerDeviceId) {
+  if (!managedDevice || managedDevice.revoked === true) return false;
+  if (!controllerDeviceId) return false;
   if (Array.isArray(managedDevice.revokedControllerIds) && managedDevice.revokedControllerIds.includes(controllerDeviceId)) {
     return false;
   }
-  if (
-    (managedDevice.restrictAllowedControllers === true || Array.isArray(managedDevice.allowedControllerIds)) &&
-    Array.isArray(managedDevice.allowedControllerIds) &&
-    managedDevice.allowedControllerIds.length > 0
-  ) {
+  if (managedDevice.restrictAllowedControllers === true) {
+    if (!Array.isArray(managedDevice.allowedControllerIds) || managedDevice.allowedControllerIds.length === 0) {
+      return false;
+    }
+    return managedDevice.allowedControllerIds.includes(controllerDeviceId);
+  }
+  if (managedDevice.restrictAllowedControllers === false) {
+    return true;
+  }
+  // Legacy fallback when restrictAllowedControllers flag is omitted: honor non-empty explicit allowlist.
+  if (Array.isArray(managedDevice.allowedControllerIds) && managedDevice.allowedControllerIds.length > 0) {
     return managedDevice.allowedControllerIds.includes(controllerDeviceId);
   }
   return true;
@@ -66,6 +73,7 @@ export class InMemoryPairingStore {
     fcmToken = null,
     allowedControllerIds = null,
     revokedControllerIds = null,
+    restrictAllowedControllers = null,
     explicitRestore = false
   }) {
     if (!VALID_ROLES.has(role) || !VALID_PLATFORMS.has(platform)) {
@@ -74,6 +82,10 @@ export class InMemoryPairingStore {
     const key = `${uid}:${deviceId}`;
     const existing = this.devices.get(key);
     const keepRevoked = existing?.revoked === true && explicitRestore !== true;
+    const resolvedRestrict =
+      typeof restrictAllowedControllers === "boolean"
+        ? restrictAllowedControllers
+        : existing?.restrictAllowedControllers ?? null;
     this.devices.set(key, {
       uid,
       deviceId,
@@ -83,6 +95,7 @@ export class InMemoryPairingStore {
       fcmToken: fcmToken ?? existing?.fcmToken ?? null,
       revoked: keepRevoked,
       revokedAtMs: keepRevoked ? existing?.revokedAtMs ?? this.nowFn() : null,
+      restrictAllowedControllers: resolvedRestrict,
       allowedControllerIds: Array.isArray(allowedControllerIds)
         ? [...allowedControllerIds]
         : existing?.allowedControllerIds ?? null,
@@ -247,6 +260,7 @@ export class FirestorePairingStore {
     fcmToken = null,
     allowedControllerIds = null,
     revokedControllerIds = null,
+    restrictAllowedControllers = null,
     explicitRestore = false
   }) {
     if (!VALID_ROLES.has(role) || !VALID_PLATFORMS.has(platform)) {
@@ -266,6 +280,9 @@ export class FirestorePairingStore {
     };
     if (keepRevoked && existing?.revokedAtMs) {
       payload.revokedAtMs = existing.revokedAtMs;
+    }
+    if (typeof restrictAllowedControllers === "boolean") {
+      payload.restrictAllowedControllers = restrictAllowedControllers;
     }
     if (Array.isArray(allowedControllerIds)) {
       payload.allowedControllerIds = allowedControllerIds;

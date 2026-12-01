@@ -26,7 +26,7 @@ class StandbySyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        RemoteScreenShareService.clearArmedPrefs(applicationContext)
+        RemoteScreenShareService.reconcileProcessState(applicationContext)
 
         val authRepo = FirebaseAuthRepository(applicationContext)
         if (!authRepo.isSignedIn()) {
