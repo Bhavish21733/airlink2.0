@@ -2781,7 +2781,7 @@ private fun NotificationsViewerDialog(isConnectedRemote: Boolean, onDismiss: () 
                 if (!supported) {
                     Text(
                         if (isConnectedRemote) {
-                            "The Child phone is running the Sideload build (no NotificationListenerService). Install the Play build on the Child phone for live alerts."
+                            "The Child phone is running the Sideload build (which omits Notification Access). Install the Play build on the Child phone for live alerts."
                         } else {
                             "Notification Sync is disabled in Sideload builds (Play Protect restriction). Install the Play build on your Child phone for notification mirroring."
                         },

@@ -1057,7 +1057,7 @@ private fun ControllerAlertsPanel(isLocalMode: Boolean) {
                     if (isLocalMode) {
                         "Notification Sync is unavailable on Sideload builds (Play Protect restriction). Install the Play build on Child for live alerts."
                     } else {
-                        "The connected Child phone is running the Sideload build (which omits NotificationListenerService). Install the Play build on the Child phone to receive notifications here."
+                        "The connected Child phone is running the Sideload build (which omits Notification Access). Install the Play build on the Child phone to receive notifications here."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
