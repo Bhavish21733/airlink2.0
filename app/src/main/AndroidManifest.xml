@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Network & Local Wi-Fi Discovery (NSD/mDNS) -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -53,11 +52,10 @@
         android:label="@string/app_name"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AirLink"
-        tools:targetApi="31">
+        android:theme="@style/Theme.AirLink">
 
         <activity
-            android:name=".MainActivity"
+            android:name="com.airlink.transfer.MainActivity"
             android:exported="true"
             android:theme="@style/Theme.AirLink">
             <intent-filter>
@@ -68,44 +66,44 @@
 
         <!-- Local Wi-Fi Mode Services (Preserved) -->
         <service
-            android:name=".service.LocalServerService"
+            android:name="com.airlink.transfer.service.LocalServerService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
         <service
-            android:name=".service.ScreenMirrorService"
+            android:name="com.airlink.transfer.service.ScreenMirrorService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
         <!-- Remote Internet Mode Services -->
         <service
-            android:name=".remote.service.RemoteSessionService"
+            android:name="com.airlink.transfer.remote.service.RemoteSessionService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
         <service
-            android:name=".remote.service.RemoteScreenShareService"
+            android:name="com.airlink.transfer.remote.service.RemoteScreenShareService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
         <service
-            android:name=".remote.service.RemoteCameraService"
+            android:name="com.airlink.transfer.remote.service.RemoteCameraService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="camera|microphone" />
 
         <service
-            android:name=".service.LocalCameraService"
+            android:name="com.airlink.transfer.service.LocalCameraService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="camera|microphone" />
 
         <service
-            android:name=".remote.fcm.AirLinkMessagingService"
+            android:name="com.airlink.transfer.remote.fcm.AirLinkMessagingService"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
@@ -113,7 +111,7 @@
         </service>
 
         <receiver
-            android:name=".remote.service.BootCompletedReceiver"
+            android:name="com.airlink.transfer.remote.service.BootCompletedReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
