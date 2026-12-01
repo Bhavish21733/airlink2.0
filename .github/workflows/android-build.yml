@@ -67,6 +67,24 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          gradle processPlayReleaseManifest processSideloadReleaseManifest --no-daemon --console=plain
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          NS = "{http://schemas.android.com/apk/res/android}"
+          summary = []
+          for label, p in [
+              ("playRelease", "app/build/intermediates/merged_manifests/playRelease/processPlayReleaseManifest/AndroidManifest.xml"),
+              ("sideloadRelease", "app/build/intermediates/merged_manifests/sideloadRelease/processSideloadReleaseManifest/AndroidManifest.xml"),
+          ]:
+              root = ET.parse(p).getroot()
+              perms = [el.get(NS + "name") for el in root.findall("uses-permission")]
+              svcs = [f"{el.get(NS + 'name')}=>{el.get(NS + 'foregroundServiceType')}" for el in root.findall("application/service")]
+              summary.append(f"=== {label} merged ({p}) ===")
+              summary.append("FGS perms: " + ", ".join(x for x in perms if x and "FOREGROUND_SERVICE" in x))
+              summary.append("Services: " + " | ".join(svcs))
+          esc = "\n".join(summary).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          print(f"::notice title=MergedManifestProof::{esc}")
+          PY
           if ! gradle testSideloadDebugUnitTest testPlayDebugUnitTest lintPlayRelease lintSideloadRelease assembleSideloadDebug assemblePlayDebug assemblePlayRelease bundlePlayRelease --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
             gradle lintPlayRelease --no-daemon --console=plain > lint_play.log 2>&1 || true
             python3 - <<'PY'
