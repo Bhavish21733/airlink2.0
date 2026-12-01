@@ -49,6 +49,9 @@ class SignalingClient(
     private var reconnectJob: Job? = null
     private var attemptCount = 0
 
+    @Volatile
+    private var isSocketOpen = false
+
     fun connect(wssUrl: String, role: RemoteRole) {
         activeUrl = wssUrl.trim()
         activeRole = role
@@ -63,11 +66,20 @@ class SignalingClient(
 
     fun disconnect() {
         shouldStayConnected = false
+        isSocketOpen = false
         reconnectJob?.cancel()
         reconnectJob = null
         webSocket?.close(1000, "User disconnected")
         webSocket = null
         listener.onDisconnected()
+    }
+
+    fun reconnectIfDisconnected() {
+        if (!shouldStayConnected || isSocketOpen) return
+        reconnectJob?.cancel()
+        reconnectJob = null
+        attemptCount = 0
+        openSocket(forceTokenRefresh = false)
     }
 
     fun requestOnlinePeers() {
@@ -96,6 +108,7 @@ class SignalingClient(
             webSocket?.cancel()
             webSocket = client.newWebSocket(req, object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) {
+                    isSocketOpen = true
                     val authFrame = JSONObject().apply {
                         put("type", "auth")
                         put("token", token)
@@ -116,6 +129,7 @@ class SignalingClient(
                 }
 
                 override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                    isSocketOpen = false
                     if (shouldStayConnected) {
                         scheduleReconnect("Closed ($code): $reason")
                     } else {
@@ -124,6 +138,7 @@ class SignalingClient(
                 }
 
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                    isSocketOpen = false
                     if (shouldStayConnected) {
                         scheduleReconnect(t.message ?: "Connection failure")
                     } else {

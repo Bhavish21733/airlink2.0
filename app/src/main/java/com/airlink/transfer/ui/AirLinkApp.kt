@@ -883,7 +883,7 @@ private fun ChildProtectedSetupScreen(
                         }
                     }
                     Text(
-                        "Finish the 1-time permissions below. After that, the Parent phone can connect anytime without prompting here.",
+                        "Finish items 1-5 once — they stay permanent even after phone restarts or hiding the app icon. Only Screen Mirror Guard resets after a reboot (Android OS rule).",
                         color = Color.White.copy(alpha = 0.9f),
                         style = MaterialTheme.typography.bodySmall
                     )

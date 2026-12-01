@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -68,6 +70,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     private var signalingClient: SignalingClient? = null
     private var rtcManager: WebRtcPeerManager? = null
     private var fileCoordinator: RemoteProtocol.FileTransferCoordinator? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var notifJob: Job? = null
     private var connectionTimeoutJob: Job? = null
 
@@ -108,6 +112,21 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         )
         remoteEglContext = rtcManager?.eglBase?.eglBaseContext
         observeLiveNotifications()
+        registerNetworkRecovery()
+    }
+
+    private fun registerNetworkRecovery() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        connectivityManager = cm
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (ServerState.state.value.remote.isStandbyActive) {
+                    signalingClient?.reconnectIfDisconnected()
+                }
+            }
+        }
+        networkCallback = cb
+        runCatching { cm.registerDefaultNetworkCallback(cb) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -116,7 +135,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START_STANDBY -> {
+            ACTION_START_STANDBY, null -> {
                 val notification = buildStandbyNotification("Standby online for remote access")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(
@@ -128,10 +147,31 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                     startForeground(NOTIFICATION_ID, notification)
                 }
 
-                val ui = ServerState.state.value.remote
-                currentRole = ui.role
-                val wssUrl = ui.signalingUrl.ifBlank { BuildConfig.REMOTE_SIGNALING_WSS_URL }
-                startSignaling(wssUrl, currentRole)
+                val remotePrefs = getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
+                val savedRole = if (remotePrefs.getString("device_role", null) == RemoteRole.MANAGED.wireValue) {
+                    RemoteRole.MANAGED
+                } else {
+                    ServerState.state.value.remote.role
+                }
+                val savedWss = remotePrefs.getString("wss_url", null)?.takeIf { it.isNotBlank() }
+                    ?: ServerState.state.value.remote.signalingUrl.ifBlank { BuildConfig.REMOTE_SIGNALING_WSS_URL }
+                val savedApi = remotePrefs.getString("api_url", null)?.takeIf { it.isNotBlank() }
+                    ?: ServerState.state.value.remote.apiBaseUrl.ifBlank { BuildConfig.REMOTE_API_BASE_URL }
+
+                currentRole = savedRole
+                ServerState.updateRemote {
+                    it.copy(
+                        isFirebaseConfigured = authRepo.isFirebaseConfigured(),
+                        isSignedIn = authRepo.isSignedIn(),
+                        uid = authRepo.currentUid().orEmpty(),
+                        userEmail = authRepo.currentEmail().orEmpty(),
+                        localDeviceId = authRepo.getOrCreateDeviceId(),
+                        role = savedRole,
+                        signalingUrl = savedWss,
+                        apiBaseUrl = savedApi
+                    )
+                }
+                startSignaling(savedWss, currentRole)
             }
         }
         return START_STICKY
@@ -203,6 +243,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         }
 
         startSessionTimeoutWatchdog()
+        val apiBase = ServerState.state.value.remote.apiBaseUrl.ifBlank { BuildConfig.REMOTE_API_BASE_URL }
+        if (apiBase.isNotBlank()) {
+            scope.launch(Dispatchers.IO) {
+                registryRepo.sendBestEffortWake(apiBase, peerDeviceId)
+            }
+        }
         signalingClient?.sendJson(JSONObject().apply {
             put("type", "session-request")
             put("toDeviceId", peerDeviceId)
@@ -950,6 +996,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
 
     override fun onDestroy() {
         activeInstance = null
+        networkCallback?.let { cb -> runCatching { connectivityManager?.unregisterNetworkCallback(cb) } }
+        networkCallback = null
         connectionTimeoutJob?.cancel()
         notifJob?.cancel()
         stopService(Intent(applicationContext, RemoteScreenShareService::class.java))
