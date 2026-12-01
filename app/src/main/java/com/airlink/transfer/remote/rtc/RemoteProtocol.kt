@@ -83,10 +83,10 @@ object RemoteProtocol {
                 runCatching { entry.writerThread.interrupt() }
             }
             sendFileText(
-                JSONObject().apply {
-                    put("op", "file_cancel")
-                    put("transferId", transferId)
-                }.toString()
+                buildJsonFields(
+                    "op" to "file_cancel",
+                    "transferId" to transferId
+                )
             )
             onProgress(null)
             onStatus("Transfer cancelled.")
@@ -150,15 +150,15 @@ object RemoteProtocol {
             }
             val safeName = MediaStorageHelper.sanitizeFileName(name)
             cancelledIds.remove(transferId)
-            val startJson = JSONObject().apply {
-                put("op", "file_start")
-                put("transferId", transferId)
-                put("name", safeName)
-                put("mimeType", mimeType)
-                put("size", size)
-                put("direction", direction)
-            }
-            if (!sendFileText(startJson.toString())) return false
+            val startJsonText = buildJsonFields(
+                "op" to "file_start",
+                "transferId" to transferId,
+                "name" to safeName,
+                "mimeType" to mimeType,
+                "size" to size,
+                "direction" to direction
+            )
+            if (!sendFileText(startJsonText)) return false
 
             val idBytes = transferId.toByteArray(Charsets.UTF_8)
             val digest = MessageDigest.getInstance("SHA-256")
@@ -217,13 +217,13 @@ object RemoteProtocol {
             }
 
             val shaHex = digest.digest().joinToString("") { "%02x".format(it) }
-            val doneJson = JSONObject().apply {
-                put("op", "file_done")
-                put("transferId", transferId)
-                put("bytes", sentTotal)
-                put("sha256", shaHex)
-            }
-            val sentDone = sendFileText(doneJson.toString())
+            val doneJsonText = buildJsonFields(
+                "op" to "file_done",
+                "transferId" to transferId,
+                "bytes" to sentTotal,
+                "sha256" to shaHex
+            )
+            val sentDone = sendFileText(doneJsonText)
             onProgress(null)
             if (sentDone) {
                 onStatus("Sent $safeName ($sentTotal bytes)")
@@ -234,152 +234,177 @@ object RemoteProtocol {
         fun onFileText(text: String) {
             val json = runCatching { JSONObject(text) }.getOrNull() ?: return
             when (json.optString("op")) {
-                "file_start" -> {
-                    val transferId = json.optString("transferId").trim()
-                    if (!isValidTransferId(transferId)) {
-                        onStatus("Ignored transfer with invalid transferId.")
-                        return
-                    }
-                    if (incoming.containsKey(transferId)) {
-                        sendFileError(transferId, "Duplicate transferId rejected.")
-                        onStatus("Rejected duplicate transferId: $transferId")
-                        return
-                    }
-                    if (incoming.size >= maxConcurrentIncoming) {
-                        sendFileError(transferId, "Concurrent transfer limit ($maxConcurrentIncoming) reached.")
-                        onStatus("Rejected $transferId: max concurrent transfers reached.")
-                        return
-                    }
+                "file_start" -> handleFileStart(
+                    transferId = json.optString("transferId"),
+                    name = json.optString("name", "remote_file"),
+                    mimeType = json.optString("mimeType", "application/octet-stream"),
+                    size = json.optLong("size", -1L),
+                    direction = json.optString("direction", "upload")
+                )
 
-                    val size = json.optLong("size", -1L)
-                    if (size < 0L || size > maxFileSizeBytes) {
-                        sendFileError(transferId, "Declared size ($size) exceeds limit ($maxFileSizeBytes).")
-                        onStatus("Rejected file: invalid or oversized ($size bytes).")
-                        return
-                    }
+                "file_done" -> handleFileDone(
+                    transferId = json.optString("transferId"),
+                    expectedSha = json.optString("sha256", ""),
+                    reportedBytes = if (json.has("bytes")) json.optLong("bytes", -1L) else -1L
+                )
 
-                    val safeName = MediaStorageHelper.sanitizeFileName(
-                        json.optString("name", "remote_file").ifBlank { "remote_file" }
-                    )
-                    val mime = json.optString("mimeType", "application/octet-stream")
-                        .ifBlank { "application/octet-stream" }
-                    val direction = json.optString("direction", "upload")
+                "file_cancel" -> handleFileCancel(json.optString("transferId"))
 
-                    val pipeIn = PipedInputStream(64 * 1024)
-                    val pipeOut = PipedOutputStream(pipeIn)
+                "file_error" -> handleFileError(
+                    transferId = json.optString("transferId"),
+                    error = json.optString("error", "Remote transfer error")
+                )
+            }
+        }
 
-                    lateinit var entryRef: IncomingTransfer
-                    val worker = thread(name = "AirLinkRemoteSave-$transferId", start = false) {
-                        try {
-                            val written = saveSink(safeName, mime, pipeIn)
-                            entryRef.bytesWrittenToSink = written
-                        } catch (err: Throwable) {
-                            entryRef.writeError = err
-                            entryRef.failureReason = err.message ?: err.javaClass.simpleName
-                        } finally {
-                            runCatching { pipeIn.close() }
-                        }
-                    }
+        fun handleFileStart(
+            transferId: String,
+            name: String,
+            mimeType: String = "application/octet-stream",
+            size: Long,
+            direction: String = "upload"
+        ) {
+            val cleanId = transferId.trim()
+            if (!isValidTransferId(cleanId)) {
+                onStatus("Ignored transfer with invalid transferId.")
+                return
+            }
+            if (incoming.containsKey(cleanId)) {
+                sendFileError(cleanId, "Duplicate transferId rejected.")
+                onStatus("Rejected duplicate transferId: $cleanId")
+                return
+            }
+            if (incoming.size >= maxConcurrentIncoming) {
+                sendFileError(cleanId, "Concurrent transfer limit ($maxConcurrentIncoming) reached.")
+                onStatus("Rejected $cleanId: max concurrent transfers reached.")
+                return
+            }
 
-                    entryRef = IncomingTransfer(
-                        transferId = transferId,
-                        name = safeName,
-                        mimeType = mime,
-                        expectedSize = size,
-                        direction = direction,
-                        pipeOut = pipeOut,
-                        writerThread = worker
-                    )
-                    val prev = incoming.putIfAbsent(transferId, entryRef)
-                    if (prev != null) {
-                        runCatching { pipeOut.close() }
-                        runCatching { pipeIn.close() }
-                        sendFileError(transferId, "Duplicate concurrent transferId.")
-                        return
-                    }
-                    worker.start()
-                    onStatus("Receiving $safeName...")
-                }
+            if (size < 0L || size > maxFileSizeBytes) {
+                sendFileError(cleanId, "Declared size ($size) exceeds limit ($maxFileSizeBytes).")
+                onStatus("Rejected file: invalid or oversized ($size bytes).")
+                return
+            }
 
-                "file_done" -> {
-                    val transferId = json.optString("transferId").trim()
-                    val expectedSha = json.optString("sha256", "").trim()
-                    val reportedBytes = if (json.has("bytes")) json.optLong("bytes", -1L) else -1L
-                    val entry = incoming.remove(transferId) ?: return
+            val safeName = MediaStorageHelper.sanitizeFileName(name.ifBlank { "remote_file" })
+            val mime = mimeType.ifBlank { "application/octet-stream" }
 
-                    runCatching { entry.pipeOut.close() }
-                    runCatching { entry.writerThread.join(WRITER_JOIN_TIMEOUT_MS) }
-                    onProgress(null)
+            val pipeIn = PipedInputStream(64 * 1024)
+            val pipeOut = PipedOutputStream(pipeIn)
 
-                    if (entry.writerThread.isAlive) {
-                        runCatching { entry.writerThread.interrupt() }
-                        val err = "Disk save timed out for ${entry.name}"
-                        sendFileError(transferId, err)
-                        onStatus(err)
-                        return
-                    }
-
-                    val writeFailure = entry.writeError ?: entry.failureReason?.let { IllegalStateException(it) }
-                    if (writeFailure != null) {
-                        val err = "Save failed (${entry.name}): ${writeFailure.message}"
-                        sendFileError(transferId, err)
-                        onStatus(err)
-                        return
-                    }
-
-                    if (entry.bytesReceived != entry.expectedSize ||
-                        (reportedBytes >= 0L && entry.bytesReceived != reportedBytes)
-                    ) {
-                        val err = "Incomplete transfer (${entry.name}): received ${entry.bytesReceived} of ${entry.expectedSize} bytes"
-                        sendFileError(transferId, err)
-                        onStatus(err)
-                        return
-                    }
-
-                    if (entry.bytesWrittenToSink != entry.bytesReceived) {
-                        val err = "Storage write mismatch (${entry.name}): wrote ${entry.bytesWrittenToSink} of ${entry.bytesReceived} bytes"
-                        sendFileError(transferId, err)
-                        onStatus(err)
-                        return
-                    }
-
-                    val actualSha = entry.digest.digest().joinToString("") { "%02x".format(it) }
-                    if (expectedSha.isNotBlank() && !actualSha.equals(expectedSha, ignoreCase = true)) {
-                        val err = "Checksum mismatch for ${entry.name}"
-                        sendFileError(transferId, err)
-                        onStatus(err)
-                        return
-                    }
-
-                    onStatus("Received ${entry.name} (${entry.bytesReceived} bytes)")
-                    onDownloadComplete(entry.name, entry.bytesReceived)
-                }
-
-                "file_cancel" -> {
-                    val transferId = json.optString("transferId").trim()
-                    cancelledIds.add(transferId)
-                    val entry = incoming.remove(transferId)
-                    if (entry != null) {
-                        entry.failureReason = "Remote peer cancelled transfer."
-                        runCatching { entry.pipeOut.close() }
-                        runCatching { entry.writerThread.interrupt() }
-                    }
-                    onProgress(null)
-                    onStatus("Remote peer cancelled transfer.")
-                }
-
-                "file_error" -> {
-                    val transferId = json.optString("transferId").trim()
-                    val entry = incoming.remove(transferId)
-                    if (entry != null) {
-                        entry.failureReason = json.optString("error", "Remote transfer error")
-                        runCatching { entry.pipeOut.close() }
-                        runCatching { entry.writerThread.interrupt() }
-                    }
-                    onProgress(null)
-                    onStatus("Remote transfer error: ${json.optString("error")}")
+            lateinit var entryRef: IncomingTransfer
+            val worker = thread(name = "AirLinkRemoteSave-$cleanId", start = false) {
+                try {
+                    val written = saveSink(safeName, mime, pipeIn)
+                    entryRef.bytesWrittenToSink = written
+                } catch (err: Throwable) {
+                    entryRef.writeError = err
+                    entryRef.failureReason = err.message ?: err.javaClass.simpleName
+                } finally {
+                    runCatching { pipeIn.close() }
                 }
             }
+
+            entryRef = IncomingTransfer(
+                transferId = cleanId,
+                name = safeName,
+                mimeType = mime,
+                expectedSize = size,
+                direction = direction,
+                pipeOut = pipeOut,
+                writerThread = worker
+            )
+            val prev = incoming.putIfAbsent(cleanId, entryRef)
+            if (prev != null) {
+                runCatching { pipeOut.close() }
+                runCatching { pipeIn.close() }
+                sendFileError(cleanId, "Duplicate concurrent transferId.")
+                return
+            }
+            worker.start()
+            onStatus("Receiving $safeName...")
+        }
+
+        fun handleFileDone(
+            transferId: String,
+            expectedSha: String = "",
+            reportedBytes: Long = -1L
+        ) {
+            val cleanId = transferId.trim()
+            val cleanSha = expectedSha.trim()
+            val entry = incoming.remove(cleanId) ?: return
+
+            runCatching { entry.pipeOut.close() }
+            runCatching { entry.writerThread.join(WRITER_JOIN_TIMEOUT_MS) }
+            onProgress(null)
+
+            if (entry.writerThread.isAlive) {
+                runCatching { entry.writerThread.interrupt() }
+                val err = "Disk save timed out for ${entry.name}"
+                sendFileError(cleanId, err)
+                onStatus(err)
+                return
+            }
+
+            val writeFailure = entry.writeError ?: entry.failureReason?.let { IllegalStateException(it) }
+            if (writeFailure != null) {
+                val err = "Save failed (${entry.name}): ${writeFailure.message}"
+                sendFileError(cleanId, err)
+                onStatus(err)
+                return
+            }
+
+            if (entry.bytesReceived != entry.expectedSize ||
+                (reportedBytes >= 0L && entry.bytesReceived != reportedBytes)
+            ) {
+                val err = "Incomplete transfer (${entry.name}): received ${entry.bytesReceived} of ${entry.expectedSize} bytes"
+                sendFileError(cleanId, err)
+                onStatus(err)
+                return
+            }
+
+            if (entry.bytesWrittenToSink != entry.bytesReceived) {
+                val err = "Storage write mismatch (${entry.name}): wrote ${entry.bytesWrittenToSink} of ${entry.bytesReceived} bytes"
+                sendFileError(cleanId, err)
+                onStatus(err)
+                return
+            }
+
+            val actualSha = entry.digest.digest().joinToString("") { "%02x".format(it) }
+            if (cleanSha.isNotBlank() && !actualSha.equals(cleanSha, ignoreCase = true)) {
+                val err = "Checksum mismatch for ${entry.name}"
+                sendFileError(cleanId, err)
+                onStatus(err)
+                return
+            }
+
+            onStatus("Received ${entry.name} (${entry.bytesReceived} bytes)")
+            onDownloadComplete(entry.name, entry.bytesReceived)
+        }
+
+        fun handleFileCancel(transferId: String) {
+            val cleanId = transferId.trim()
+            cancelledIds.add(cleanId)
+            val entry = incoming.remove(cleanId)
+            if (entry != null) {
+                entry.failureReason = "Remote peer cancelled transfer."
+                runCatching { entry.pipeOut.close() }
+                runCatching { entry.writerThread.interrupt() }
+            }
+            onProgress(null)
+            onStatus("Remote peer cancelled transfer.")
+        }
+
+        fun handleFileError(transferId: String, error: String) {
+            val cleanId = transferId.trim()
+            val entry = incoming.remove(cleanId)
+            if (entry != null) {
+                entry.failureReason = error
+                runCatching { entry.pipeOut.close() }
+                runCatching { entry.writerThread.interrupt() }
+            }
+            onProgress(null)
+            onStatus("Remote transfer error: $error")
         }
 
         fun onFileBinary(frame: ByteArray) {
@@ -447,13 +472,42 @@ object RemoteProtocol {
 
         private fun sendFileError(transferId: String, message: String) {
             sendFileText(
-                JSONObject().apply {
-                    put("op", "file_error")
-                    put("transferId", transferId)
-                    put("error", message)
-                }.toString()
+                buildJsonFields(
+                    "op" to "file_error",
+                    "transferId" to transferId,
+                    "error" to message
+                )
             )
         }
+    }
+
+    private fun buildJsonFields(vararg pairs: Pair<String, Any>): String {
+        val sb = StringBuilder("{")
+        pairs.forEachIndexed { idx, (key, value) ->
+            if (idx > 0) sb.append(',')
+            sb.append('"').append(escapeJson(key)).append("\":")
+            when (value) {
+                is Number, is Boolean -> sb.append(value)
+                else -> sb.append('"').append(escapeJson(value.toString())).append('"')
+            }
+        }
+        sb.append('}')
+        return sb.toString()
+    }
+
+    private fun escapeJson(raw: String): String {
+        val out = StringBuilder(raw.length + 8)
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> out.append("\\\\")
+                '"' -> out.append("\\\"")
+                '\n' -> out.append("\\n")
+                '\r' -> out.append("\\r")
+                '\t' -> out.append("\\t")
+                else -> if (ch.code < 0x20) out.append(String.format("\\u%04x", ch.code)) else out.append(ch)
+            }
+        }
+        return out.toString()
     }
 
     fun isValidTransferId(transferId: String): Boolean = VALID_TRANSFER_ID_REGEX.matches(transferId)

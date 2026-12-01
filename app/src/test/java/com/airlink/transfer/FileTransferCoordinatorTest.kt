@@ -2,7 +2,6 @@ package com.airlink.transfer
 
 import com.airlink.transfer.remote.rtc.RemoteProtocol
 import kotlinx.coroutines.runBlocking
-import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,8 +29,7 @@ class FileTransferCoordinatorTest {
         val savedFiles = mutableMapOf<String, ByteArray>()
         val downloads = mutableListOf<String>()
 
-        lateinit var coord: RemoteProtocol.FileTransferCoordinator
-        coord = RemoteProtocol.FileTransferCoordinator(
+        val coord = RemoteProtocol.FileTransferCoordinator(
             context = null,
             sendFileText = { text -> controlMsgs.add(text); true },
             sendFileBinary = { _ -> true },
@@ -56,23 +54,17 @@ class FileTransferCoordinatorTest {
         val (coord, savedFiles, downloads) = makeHarness()
         val payload = "AirLink-FileTransfer-Payload-Data-123456".toByteArray()
 
-        coord.onFileText(
-            JSONObject().apply {
-                put("op", "file_start")
-                put("transferId", "tx-valid-01")
-                put("name", "../../folder/report.txt")
-                put("mimeType", "text/plain")
-                put("size", payload.size)
-            }.toString()
+        coord.handleFileStart(
+            transferId = "tx-valid-01",
+            name = "../../folder/report.txt",
+            mimeType = "text/plain",
+            size = payload.size.toLong()
         )
         coord.onFileBinary(RemoteProtocol.buildBinaryFrame("tx-valid-01".toByteArray(), payload, payload.size))
-        coord.onFileText(
-            JSONObject().apply {
-                put("op", "file_done")
-                put("transferId", "tx-valid-01")
-                put("bytes", payload.size)
-                put("sha256", sha256Hex(payload))
-            }.toString()
+        coord.handleFileDone(
+            transferId = "tx-valid-01",
+            expectedSha = sha256Hex(payload),
+            reportedBytes = payload.size.toLong()
         )
 
         assertEquals(listOf("report.txt:${payload.size}"), downloads)
@@ -84,21 +76,15 @@ class FileTransferCoordinatorTest {
     fun `empty zero-byte file roundtrips cleanly`() {
         val (coord, savedFiles, downloads) = makeHarness()
         val empty = ByteArray(0)
-        coord.onFileText(
-            JSONObject().apply {
-                put("op", "file_start")
-                put("transferId", "tx-empty-01")
-                put("name", "empty.bin")
-                put("size", 0L)
-            }.toString()
+        coord.handleFileStart(
+            transferId = "tx-empty-01",
+            name = "empty.bin",
+            size = 0L
         )
-        coord.onFileText(
-            JSONObject().apply {
-                put("op", "file_done")
-                put("transferId", "tx-empty-01")
-                put("bytes", 0L)
-                put("sha256", sha256Hex(empty))
-            }.toString()
+        coord.handleFileDone(
+            transferId = "tx-empty-01",
+            expectedSha = sha256Hex(empty),
+            reportedBytes = 0L
         )
 
         assertEquals(listOf("empty.bin:0"), downloads)
@@ -122,29 +108,19 @@ class FileTransferCoordinatorTest {
         )
 
         // 1. Oversized file rejected immediately
-        coord.onFileText(JSONObject().apply {
-            put("op", "file_start"); put("transferId", "tx-big"); put("name", "big.bin"); put("size", 101L)
-        }.toString())
+        coord.handleFileStart(transferId = "tx-big", name = "big.bin", size = 101L)
         assertEquals(0, coord.activeIncomingCount())
         assertTrue(sentErrors.last().contains("file_error"))
 
         // 2. Duplicate transferId rejected without disturbing original
-        coord.onFileText(JSONObject().apply {
-            put("op", "file_start"); put("transferId", "tx-1"); put("name", "a.bin"); put("size", 10L)
-        }.toString())
-        coord.onFileText(JSONObject().apply {
-            put("op", "file_start"); put("transferId", "tx-1"); put("name", "b.bin"); put("size", 10L)
-        }.toString())
+        coord.handleFileStart(transferId = "tx-1", name = "a.bin", size = 10L)
+        coord.handleFileStart(transferId = "tx-1", name = "b.bin", size = 10L)
         assertEquals(1, coord.activeIncomingCount())
         assertTrue(sentErrors.last().contains("Duplicate"))
 
         // 3. Concurrency cap (max = 2)
-        coord.onFileText(JSONObject().apply {
-            put("op", "file_start"); put("transferId", "tx-2"); put("name", "c.bin"); put("size", 10L)
-        }.toString())
-        coord.onFileText(JSONObject().apply {
-            put("op", "file_start"); put("transferId", "tx-3"); put("name", "d.bin"); put("size", 10L)
-        }.toString())
+        coord.handleFileStart(transferId = "tx-2", name = "c.bin", size = 10L)
+        coord.handleFileStart(transferId = "tx-3", name = "d.bin", size = 10L)
         assertEquals(2, coord.activeIncomingCount())
         assertTrue(sentErrors.last().contains("Concurrent"))
 
@@ -168,29 +144,27 @@ class FileTransferCoordinatorTest {
 
         // Checksum mismatch
         val data = "hello-world".toByteArray()
-        coord.onFileText(JSONObject().apply {
-            put("op", "file_start"); put("transferId", "tx-badsha"); put("name", "bad.bin"); put("size", data.size)
-        }.toString())
+        coord.handleFileStart(transferId = "tx-badsha", name = "bad.bin", size = data.size.toLong())
         coord.onFileBinary(RemoteProtocol.buildBinaryFrame("tx-badsha".toByteArray(), data, data.size))
-        coord.onFileText(JSONObject().apply {
-            put("op", "file_done"); put("transferId", "tx-badsha"); put("bytes", data.size); put("sha256", "0000")
-        }.toString())
+        coord.handleFileDone(transferId = "tx-badsha", expectedSha = "0000", reportedBytes = data.size.toLong())
         assertTrue(downloads.isEmpty())
         assertTrue(errors.last().contains("Checksum"))
 
         // Truncated stream (missing bytes vs declared expectedSize)
-        coord.onFileText(JSONObject().apply {
-            put("op", "file_start"); put("transferId", "tx-short"); put("name", "short.bin"); put("size", 50L)
-        }.toString())
+        coord.handleFileStart(transferId = "tx-short", name = "short.bin", size = 50L)
         coord.onFileBinary(RemoteProtocol.buildBinaryFrame("tx-short".toByteArray(), data, data.size))
-        coord.onFileText(JSONObject().apply {
-            put("op", "file_done"); put("transferId", "tx-short"); put("bytes", 50L)
-        }.toString())
+        coord.handleFileDone(transferId = "tx-short", expectedSha = "", reportedBytes = 50L)
         assertTrue(downloads.isEmpty())
         assertTrue(errors.last().contains("Incomplete"))
 
+        // Cancelled mid-transfer
+        coord.handleFileStart(transferId = "tx-cancel", name = "c.bin", size = 50L)
+        coord.handleFileCancel("tx-cancel")
+        assertEquals(0, coord.activeIncomingCount())
+        assertTrue(downloads.isEmpty())
+
         // Writer exception propagation
-        val (_, _, errDownloads) = makeHarness(failSaveWith = IOException("Disk full"))
+        val errDownloads = mutableListOf<String>()
         val coordFail = RemoteProtocol.FileTransferCoordinator(
             context = null,
             sendFileText = { errors.add(it); true },
@@ -204,13 +178,9 @@ class FileTransferCoordinatorTest {
                 throw IOException("Disk full")
             }
         )
-        coordFail.onFileText(JSONObject().apply {
-            put("op", "file_start"); put("transferId", "tx-ioerr"); put("name", "err.bin"); put("size", data.size)
-        }.toString())
+        coordFail.handleFileStart(transferId = "tx-ioerr", name = "err.bin", size = data.size.toLong())
         coordFail.onFileBinary(RemoteProtocol.buildBinaryFrame("tx-ioerr".toByteArray(), data, data.size))
-        coordFail.onFileText(JSONObject().apply {
-            put("op", "file_done"); put("transferId", "tx-ioerr"); put("bytes", data.size); put("sha256", sha256Hex(data))
-        }.toString())
+        coordFail.handleFileDone(transferId = "tx-ioerr", expectedSha = sha256Hex(data), reportedBytes = data.size.toLong())
         assertTrue(errDownloads.isEmpty())
         assertTrue(errors.last().contains("Disk full"))
     }
@@ -238,9 +208,12 @@ class FileTransferCoordinatorTest {
         assertTrue(ok)
         assertEquals(2, sentText.size)
         assertEquals(1, sentFrames.size)
-        val doneJson = JSONObject(sentText.last())
-        assertEquals("file_done", doneJson.getString("op"))
-        assertEquals(bytes.size.toLong(), doneJson.getLong("bytes"))
-        assertEquals(sha256Hex(bytes), doneJson.getString("sha256"))
+        val startMsg = sentText.first()
+        val doneMsg = sentText.last()
+        assertTrue(startMsg.contains("\"op\":\"file_start\""))
+        assertTrue(startMsg.contains("\"name\":\"ok.txt\""))
+        assertTrue(doneMsg.contains("\"op\":\"file_done\""))
+        assertTrue(doneMsg.contains("\"bytes\":${bytes.size}"))
+        assertTrue(doneMsg.contains("\"sha256\":\"${sha256Hex(bytes)}\""))
     }
 }
