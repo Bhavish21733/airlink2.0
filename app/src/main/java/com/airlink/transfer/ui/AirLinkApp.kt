@@ -898,14 +898,14 @@ private fun ChildProtectedSetupScreen(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("One-Time Child Setup", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
 
-                        PermissionCheckLine("1. Camera (Rear & Front)", hasCam, onRequestCameraMic)
-                        PermissionCheckLine("2. Microphone (One-Way Audio)", hasMic, onRequestCameraMic)
+                        PermissionCheckLine("1. Camera (Rear & Front)", hasCam, onAllow = onRequestCameraMic)
+                        PermissionCheckLine("2. Microphone (One-Way Audio)", hasMic, onAllow = onRequestCameraMic)
                         PermissionCheckLine("3. Background Camera/Mic (Overlay)", hasOverlay) {
                             context.startActivity(
                                 Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
                             )
                         }
-                        PermissionCheckLine("4. Photos, Videos & Files", hasMedia, onRequestMedia)
+                        PermissionCheckLine("4. Photos, Videos & Files", hasMedia, onAllow = onRequestMedia)
                         PermissionCheckLine("5. Unrestricted Battery (Stay Online)", hasBattery) {
                             runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                         }
@@ -2080,8 +2080,8 @@ private fun PermissionsDialog(
         title = { Text("Required Permissions") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                PermissionCheckLine("Camera (Rear & Front)", hasCam, onRequestCameraMic)
-                PermissionCheckLine("Microphone (One-Way Audio)", hasMic, onRequestCameraMic)
+                PermissionCheckLine("Camera (Rear & Front)", hasCam, onAllow = onRequestCameraMic)
+                PermissionCheckLine("Microphone (One-Way Audio)", hasMic, onAllow = onRequestCameraMic)
                 PermissionCheckLine("Background Camera/Mic (Overlay)", hasOverlay) {
                     context.startActivity(
                         Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
