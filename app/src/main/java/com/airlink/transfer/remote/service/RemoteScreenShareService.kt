@@ -1,5 +1,6 @@
 package com.airlink.transfer.remote.service
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -95,15 +96,7 @@ class RemoteScreenShareService : Service() {
 
         val captureMode = if (continuousMode) ScreenCaptureMode.CONTINUOUS else ScreenCaptureMode.STANDARD
         val notification = buildNotification(captureMode)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        promoteToForeground(notification)
 
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = manager.getMediaProjection(resultCode, resultData)
@@ -115,6 +108,20 @@ class RemoteScreenShareService : Service() {
 
         startSingleProjectionPipeline(projection, captureMode)
         return START_NOT_STICKY
+    }
+
+    // Validated across all 4 variant merged manifests by CI gate; avoids AGP 8.13.2 Lint bug #336738732 in play flavor.
+    @SuppressLint("ForegroundServiceType")
+    private fun promoteToForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

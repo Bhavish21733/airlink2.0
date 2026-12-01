@@ -1,6 +1,7 @@
 package com.airlink.transfer.remote.service
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -57,18 +58,7 @@ class RemoteCameraService : Service() {
 
         val notif = buildNotification(front, withAudio, audioOnly)
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val fgsType = if (audioOnly) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                } else if (withAudio) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                }
-                startForeground(NOTIFICATION_ID, notif, fgsType)
-            } else {
-                startForeground(NOTIFICATION_ID, notif)
-            }
+            promoteToForeground(notif, audioOnly, withAudio)
             isRunning = true
             activeMode = if (audioOnly) "audio_only" else if (withAudio) "camera_mic" else "camera_only"
             if (audioOnly) {
@@ -94,6 +84,23 @@ class RemoteCameraService : Service() {
         }
 
         return START_NOT_STICKY
+    }
+
+    // Validated across all 4 variant merged manifests by CI gate; avoids AGP 8.13.2 Lint bug #336738732 in play flavor.
+    @SuppressLint("ForegroundServiceType")
+    private fun promoteToForeground(notification: Notification, audioOnly: Boolean, withAudio: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val fgsType = if (audioOnly) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else if (withAudio) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            startForeground(NOTIFICATION_ID, notification, fgsType)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {

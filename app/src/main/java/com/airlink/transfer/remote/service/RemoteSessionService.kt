@@ -1,6 +1,7 @@
 package com.airlink.transfer.remote.service
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -150,6 +151,20 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         runCatching { cm.registerDefaultNetworkCallback(cb) }
     }
 
+    // Validated across all 4 variant merged manifests by CI gate; avoids AGP 8.13.2 Lint bug #336738732 in play flavor.
+    @SuppressLint("ForegroundServiceType")
+    private fun promoteToForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
@@ -163,15 +178,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             ACTION_START_STANDBY, null -> {
                 val notification = buildStandbyNotification("Standby online for remote access")
                 try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(
-                            NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                        )
-                    } else {
-                        startForeground(NOTIFICATION_ID, notification)
-                    }
+                    promoteToForeground(notification)
                 } catch (ex: Exception) {
                     val detail = "Android prevented starting background dataSync service: ${ex.message}"
                     auditStore.record("STANDBY_FGS_BLOCKED", detail)

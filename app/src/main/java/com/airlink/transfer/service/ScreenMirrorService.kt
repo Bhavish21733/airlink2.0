@@ -1,5 +1,6 @@
 package com.airlink.transfer.service
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -65,6 +66,15 @@ class ScreenMirrorService : Service() {
         }
 
         val notification = buildMirrorNotification()
+        promoteToForeground(notification)
+
+        startCapture(resultCode, resultData)
+        return START_NOT_STICKY
+    }
+
+    // Validated across all 4 variant merged manifests by CI gate; avoids AGP 8.13.2 Lint bug #336738732 in play flavor.
+    @SuppressLint("ForegroundServiceType")
+    private fun promoteToForeground(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -74,9 +84,6 @@ class ScreenMirrorService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
-
-        startCapture(resultCode, resultData)
-        return START_NOT_STICKY
     }
 
     private fun startCapture(resultCode: Int, data: Intent) {

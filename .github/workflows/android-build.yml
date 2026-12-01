@@ -67,23 +67,51 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          gradle processPlayReleaseManifest processSideloadReleaseManifest --no-daemon --console=plain
+          gradle processPlayReleaseManifest processSideloadReleaseManifest processPlayDebugManifest processSideloadDebugManifest --no-daemon --console=plain
           python3 - <<'PY'
-          import pathlib, xml.etree.ElementTree as ET
+          import pathlib, sys, xml.etree.ElementTree as ET
           NS = "{http://schemas.android.com/apk/res/android}"
+          expected_perms = {
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+              "android.permission.FOREGROUND_SERVICE_CAMERA",
+              "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+          }
+          expected_services = {
+              "com.airlink.transfer.service.LocalServerService": "dataSync",
+              "com.airlink.transfer.service.ScreenMirrorService": "mediaProjection",
+              "com.airlink.transfer.remote.service.RemoteSessionService": "dataSync",
+              "com.airlink.transfer.remote.service.RemoteScreenShareService": "mediaProjection",
+              "com.airlink.transfer.remote.service.RemoteCameraService": "camera|microphone",
+              "com.airlink.transfer.service.LocalCameraService": "camera|microphone",
+          }
           summary = []
+          failures = []
           for label, p in [
               ("playRelease", "app/build/intermediates/merged_manifests/playRelease/processPlayReleaseManifest/AndroidManifest.xml"),
               ("sideloadRelease", "app/build/intermediates/merged_manifests/sideloadRelease/processSideloadReleaseManifest/AndroidManifest.xml"),
+              ("playDebug", "app/build/intermediates/merged_manifests/playDebug/processPlayDebugManifest/AndroidManifest.xml"),
+              ("sideloadDebug", "app/build/intermediates/merged_manifests/sideloadDebug/processSideloadDebugManifest/AndroidManifest.xml"),
           ]:
               root = ET.parse(p).getroot()
-              perms = [el.get(NS + "name") for el in root.findall("uses-permission")]
-              svcs = [f"{el.get(NS + 'name')}=>{el.get(NS + 'foregroundServiceType')}" for el in root.findall("application/service")]
+              perms = {el.get(NS + "name") for el in root.findall("uses-permission")}
+              missing_perms = sorted(expected_perms - perms)
+              if missing_perms:
+                  failures.append(f"{label} missing FGS permissions: {missing_perms}")
+              svc_map = {el.get(NS + "name"): el.get(NS + "foregroundServiceType") for el in root.findall("application/service")}
+              for svc_name, exp_type in expected_services.items():
+                  actual_type = svc_map.get(svc_name)
+                  if actual_type != exp_type:
+                      failures.append(f"{label} service {svc_name} expected fgsType={exp_type}, got={actual_type}")
               summary.append(f"=== {label} merged ({p}) ===")
-              summary.append("FGS perms: " + ", ".join(x for x in perms if x and "FOREGROUND_SERVICE" in x))
-              summary.append("Services: " + " | ".join(svcs))
+              summary.append("Services: " + " | ".join(f"{k}=>{v}" for k, v in svc_map.items()))
           esc = "\n".join(summary).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
           print(f"::notice title=MergedManifestProof::{esc}")
+          if failures:
+              err_esc = "\n".join(failures).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print(f"::error title=MergedManifestFgsAuditFailed::{err_esc}")
+              sys.exit(1)
           PY
           if ! gradle testSideloadDebugUnitTest testPlayDebugUnitTest lintPlayRelease lintSideloadRelease assembleSideloadDebug assemblePlayDebug assemblePlayRelease bundlePlayRelease --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
             gradle lintPlayRelease --no-daemon --console=plain > lint_play.log 2>&1 || true

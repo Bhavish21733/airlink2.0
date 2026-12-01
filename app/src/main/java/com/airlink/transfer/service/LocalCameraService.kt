@@ -183,6 +183,8 @@ class LocalCameraService : Service() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
+    // Validated across all 4 variant merged manifests by CI gate; avoids AGP 8.13.2 Lint bug #336738732 in play flavor.
+    @SuppressLint("ForegroundServiceType")
     private fun ensureForegroundStarted(withAudio: Boolean, withCamera: Boolean = true): Boolean {
         val notification = buildNotification()
         return try {

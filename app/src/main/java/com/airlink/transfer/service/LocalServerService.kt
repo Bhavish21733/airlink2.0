@@ -1,6 +1,7 @@
 package com.airlink.transfer.service
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -86,15 +87,7 @@ class LocalServerService : Service() {
             val url = "http://$ip:$PORT"
 
             val notification = buildNotification(url, activePin)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            promoteToForeground(notification)
 
             acquireWifiLock()
             startKtorServer(activePin)
@@ -102,6 +95,20 @@ class LocalServerService : Service() {
             ServerState.setRunning(running = true, url = url, pin = activePin)
         }
         return START_NOT_STICKY
+    }
+
+    // Validated across all 4 variant merged manifests by CI gate; avoids AGP 8.13.2 Lint bug #336738732 in play flavor.
+    @SuppressLint("ForegroundServiceType")
+    private fun promoteToForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
