@@ -4,14 +4,18 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.util.DisplayMetrics
+import android.view.Surface
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import com.airlink.transfer.remote.model.IceTransportMode
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
+import org.webrtc.CapturerObserver
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraEnumerator
 import org.webrtc.CameraVideoCapturer
@@ -31,6 +35,8 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSink
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
@@ -248,6 +254,33 @@ class WebRtcPeerManager(
 
     fun fileChannelBufferedAmount(): Long = fileChannel?.bufferedAmount() ?: 0L
 
+    fun startScreenShareFromProjection(projection: MediaProjection) {
+        val pc = peerConnection ?: return
+        val f = factory ?: return
+        stopCameraTrack()
+        stopScreenShareTrack()
+
+        val capturer = ReusableProjectionCapturer(context, projection)
+        screenCapturer = capturer
+
+        val helper = SurfaceTextureHelper.create("AirLinkRemoteScreen", eglBase.eglBaseContext)
+        screenTextureHelper = helper
+
+        val source = f.createVideoSource(true)
+        screenVideoSource = source
+        capturer.initialize(helper, context, source.capturerObserver)
+
+        val (w, h) = computeScreenDimensions()
+        capturer.startCapture(w, h, 15)
+
+        val track = f.createVideoTrack("airlink_remote_screen", source)
+        screenVideoTrack = track
+        screenVideoSender = pc.addTrack(track, listOf("airlink_screen_stream"))
+        applyMaxBitrate(screenVideoSender, 1_500_000)
+
+        createOffer(iceRestart = false)
+    }
+
     fun startScreenShareTrack(mediaProjectionData: Intent) {
         val pc = peerConnection ?: return
         val f = factory ?: return
@@ -339,15 +372,70 @@ class WebRtcPeerManager(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         ) {
-            val aSource = f.createAudioSource(MediaConstraints())
-            audioSource = aSource
-            val aTrack = f.createAudioTrack("airlink_remote_audio", aSource)
-            audioTrack = aTrack
-            audioSender = pc.addTrack(aTrack, listOf("airlink_camera_stream"))
+            attachCleanAudioTrack(pc, f, "airlink_camera_stream")
         }
 
         createOffer(iceRestart = false)
         return true
+    }
+
+    fun startAudioOnlyTrack(): Boolean {
+        val pc = peerConnection ?: return false
+        val f = factory ?: return false
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            listener.onError("RECORD_AUDIO permission not granted on child phone.")
+            return false
+        }
+        stopAudioTrackOnly()
+        attachCleanAudioTrack(pc, f, "airlink_audio_stream")
+        createOffer(iceRestart = false)
+        return true
+    }
+
+    fun stopAudioTrackOnly() {
+        runCatching { audioSender?.let { peerConnection?.removeTrack(it) } }
+        audioSender = null
+        runCatching { audioTrack?.dispose() }
+        audioTrack = null
+        runCatching { audioSource?.dispose() }
+        audioSource = null
+    }
+
+    fun setAudioEnabled(enabled: Boolean): Boolean {
+        val pc = peerConnection ?: return false
+        val f = factory ?: return false
+        if (enabled) {
+            if (audioTrack != null) {
+                audioTrack?.setEnabled(true)
+                return true
+            }
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) return false
+            attachCleanAudioTrack(pc, f, "airlink_camera_stream")
+            createOffer(iceRestart = false)
+            return true
+        } else {
+            stopAudioTrackOnly()
+            createOffer(iceRestart = false)
+            return true
+        }
+    }
+
+    private fun attachCleanAudioTrack(pc: PeerConnection, f: PeerConnectionFactory, streamId: String) {
+        val audioConstraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+        }
+        val aSource = f.createAudioSource(audioConstraints)
+        audioSource = aSource
+        val aTrack = f.createAudioTrack("airlink_remote_audio", aSource)
+        audioTrack = aTrack
+        audioSender = pc.addTrack(aTrack, listOf(streamId))
     }
 
     fun switchCamera() {
@@ -529,5 +617,72 @@ class WebRtcPeerManager(
         runCatching { factory?.dispose() }
         factory = null
         runCatching { eglBase.release() }
+    }
+
+    private class ReusableProjectionCapturer(
+        private val context: Context,
+        private val projection: MediaProjection
+    ) : VideoCapturer {
+        private var helper: SurfaceTextureHelper? = null
+        private var observer: CapturerObserver? = null
+        private var virtualDisplay: VirtualDisplay? = null
+        private var surface: Surface? = null
+        private val densityDpi: Int = context.resources.displayMetrics.densityDpi
+
+        override fun initialize(
+            surfaceTextureHelper: SurfaceTextureHelper?,
+            applicationContext: Context?,
+            capturerObserver: CapturerObserver?
+        ) {
+            helper = surfaceTextureHelper
+            observer = capturerObserver
+        }
+
+        override fun startCapture(width: Int, height: Int, framerate: Int) {
+            val h = helper ?: return
+            val obs = observer ?: return
+            h.setTextureSize(width.coerceAtLeast(320), height.coerceAtLeast(320))
+            val surf = Surface(h.surfaceTexture)
+            surface = surf
+            virtualDisplay = projection.createVirtualDisplay(
+                "AirLinkRemoteScreen",
+                width.coerceAtLeast(320),
+                height.coerceAtLeast(320),
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                surf,
+                null,
+                h.handler
+            )
+            h.startListening(object : VideoSink {
+                override fun onFrame(frame: VideoFrame?) {
+                    if (frame != null) obs.onFrameCaptured(frame)
+                }
+            })
+            obs.onCapturerStarted(true)
+        }
+
+        override fun stopCapture() {
+            runCatching { helper?.stopListening() }
+            runCatching { virtualDisplay?.release() }
+            virtualDisplay = null
+            runCatching { surface?.release() }
+            surface = null
+            runCatching { observer?.onCapturerStopped() }
+        }
+
+        override fun changeCaptureFormat(width: Int, height: Int, framerate: Int) {
+            val h = helper ?: return
+            val w = width.coerceAtLeast(320)
+            val ht = height.coerceAtLeast(320)
+            h.setTextureSize(w, ht)
+            runCatching { virtualDisplay?.resize(w, ht, densityDpi) }
+        }
+
+        override fun dispose() {
+            stopCapture()
+        }
+
+        override fun isScreencast(): Boolean = true
     }
 }

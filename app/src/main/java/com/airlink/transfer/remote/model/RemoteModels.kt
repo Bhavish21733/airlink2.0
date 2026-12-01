@@ -54,6 +54,13 @@ data class RemoteFileSummary(
     val dateModifiedSec: Long = 0L
 )
 
+data class RemoteAppInfo(
+    val appName: String,
+    val packageName: String,
+    val versionName: String,
+    val sizeBytes: Long
+)
+
 data class PendingConsentPrompt(
     val fromDeviceId: String,
     val fromClientType: String,
@@ -92,7 +99,9 @@ data class RemoteUiState(
     val activeIceCandidateType: String = "",
     val connectedPeerId: String = "",
     val isRemoteScreenActive: Boolean = false,
+    val isScreenMirrorArmed: Boolean = false,
     val isRemoteCameraActive: Boolean = false,
+    val isRemoteAudioOnlyActive: Boolean = false,
     val isCameraFront: Boolean = false,
     val isCameraAudioEnabled: Boolean = false,
     val isTorchOn: Boolean = false,
@@ -101,6 +110,8 @@ data class RemoteUiState(
     val pairingExpiresAt: String = "",
     val devices: List<RemoteDeviceRecord> = emptyList(),
     val remoteFiles: List<RemoteFileSummary> = emptyList(),
+    val remoteApps: List<RemoteAppInfo> = emptyList(),
+    val remoteClipboardText: String = "",
     val activeFileCategory: String = "airlink",
     val activeTransfer: RemoteProtocol.TransferProgress? = null,
     val remoteNotifications: List<SyncedNotification> = emptyList(),

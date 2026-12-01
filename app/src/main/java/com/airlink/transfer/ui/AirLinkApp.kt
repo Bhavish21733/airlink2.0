@@ -12,7 +12,6 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,35 +41,24 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BatteryChargingFull
-import androidx.compose.material.icons.filled.CameraAlt
-import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Cast
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
-import androidx.compose.material.icons.filled.FlashlightOff
-import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -114,6 +102,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.airlink.transfer.BuildConfig
 import com.airlink.transfer.billing.BillingManager
 import com.airlink.transfer.data.ClipboardHelper
@@ -121,23 +112,16 @@ import com.airlink.transfer.data.InstalledAppItem
 import com.airlink.transfer.data.MediaStorageHelper
 import com.airlink.transfer.data.NotificationPrivacyPrefs
 import com.airlink.transfer.data.StoredFileItem
-import com.airlink.transfer.model.NearbyPeer
 import com.airlink.transfer.model.ServerState
-import com.airlink.transfer.network.LocalConnectionCode
-import com.airlink.transfer.network.LocalPeerSessionManager
-import com.airlink.transfer.network.NearbyDiscoveryManager
 import com.airlink.transfer.remote.auth.FirebaseAuthRepository
 import com.airlink.transfer.remote.firestore.DeviceRegistryRepository
 import com.airlink.transfer.remote.model.IceTransportMode
 import com.airlink.transfer.remote.model.RemotePhase
-import com.airlink.transfer.remote.service.RemoteCameraService
+import com.airlink.transfer.remote.model.RemoteRole
 import com.airlink.transfer.remote.service.RemoteScreenShareService
 import com.airlink.transfer.remote.service.RemoteSessionService
 import com.airlink.transfer.service.CameraStreamHub
-import com.airlink.transfer.service.LocalCameraService
-import com.airlink.transfer.service.LocalServerService
 import com.airlink.transfer.service.NotificationSyncService
-import com.airlink.transfer.service.ScreenMirrorService
 import com.airlink.transfer.update.AppUpdateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -147,7 +131,6 @@ private val BrandBlue = Color(0xFF3B5BDB)
 private val BrandIndigo = Color(0xFF4C6EF5)
 private val BrandEmerald = Color(0xFF0CA678)
 private val BrandAmber = Color(0xFFF59F00)
-private val BrandSky = Color(0xFF228BE6)
 private val SoftBgLight = Color(0xFFF5F7FB)
 
 @Composable
@@ -157,6 +140,7 @@ fun AirLinkApp(
     onToggleDarkMode: (Boolean) -> Unit,
     onRequestScreenMirror: () -> Unit,
     onRequestRemoteScreenShare: () -> Unit,
+    onArmChildScreenMirror: () -> Unit,
     onRequestMediaPermissions: () -> Unit,
     onRequestCameraMicPermissions: () -> Unit,
     onPickFilesToSend: ((List<Uri>) -> Unit) -> Unit
@@ -164,7 +148,6 @@ fun AirLinkApp(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by ServerState.state.collectAsState()
-    val localPeer by LocalPeerSessionManager.state.collectAsState()
     val remote = uiState.remote
     val isRemoteConnected =
         remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
@@ -176,33 +159,52 @@ fun AirLinkApp(
     var selectedTab by remember { mutableIntStateOf(0) } // 0=Device, 1=Connect, 2=Files, 3=My
     var activeControllerTool by remember { mutableIntStateOf(0) }
     var showControllerOverlay by remember { mutableStateOf(false) }
+    var permRefreshTick by remember { mutableIntStateOf(0) }
 
-    // Global shared modals
-    var showConnectModal by remember { mutableStateOf(false) }
-    var showAccountModal by remember { mutableStateOf(false) }
+    // Shared modal dialogs
+    var showPairingCodeModal by remember { mutableStateOf(false) }
     var showPermissionsModal by remember { mutableStateOf(false) }
-    var showQrModal by remember { mutableStateOf(false) }
     var showReliabilityModal by remember { mutableStateOf(false) }
     var showProModal by remember { mutableStateOf(false) }
     var showAdvancedModal by remember { mutableStateOf(false) }
     var showNotificationsModal by remember { mutableStateOf(false) }
     var showCloudSetupModal by remember { mutableStateOf(false) }
     var showUpdateModal by remember { mutableStateOf(false) }
+    var pendingChildPairPrompt by remember { mutableStateOf(false) }
 
-    val discoveryManager = remember { NearbyDiscoveryManager(context) }
-    DisposableEffect(Unit) {
-        discoveryManager.startDiscovery()
-        onDispose { discoveryManager.stopDiscovery() }
+    // Refresh permissions & cloud peers every time the user returns to the app
+    val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(lifecycleOwner, remote.isSignedIn) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permRefreshTick++
+                if (remote.isSignedIn && remote.role == RemoteRole.CONTROLLER) {
+                    scope.launch {
+                        val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
+                            .filter { it.role == RemoteRole.MANAGED.wireValue }
+                        ServerState.updateRemote { it.copy(devices = devs) }
+                        RemoteSessionService.activeInstance?.refreshOnlinePeers()
+                    }
+                }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
-        LocalPeerSessionManager.loadSavedDevices(context)
         AppUpdateManager.checkForUpdates(silent = true)
         val configured = authRepo.isFirebaseConfigured()
         val signedIn = authRepo.isSignedIn()
         val devId = authRepo.getOrCreateDeviceId()
         val savedWss = remotePrefs.getString("wss_url", null) ?: BuildConfig.REMOTE_SIGNALING_WSS_URL
         val savedApi = remotePrefs.getString("api_url", null) ?: BuildConfig.REMOTE_API_BASE_URL
+        val savedRoleWire = remotePrefs.getString("device_role", null)
+        val resolvedRole = when (savedRoleWire) {
+            RemoteRole.MANAGED.wireValue -> RemoteRole.MANAGED
+            RemoteRole.CONTROLLER.wireValue -> RemoteRole.CONTROLLER
+            else -> RemoteRole.CONTROLLER
+        }
         ServerState.updateRemote {
             it.copy(
                 isFirebaseConfigured = configured,
@@ -210,14 +212,19 @@ fun AirLinkApp(
                 uid = authRepo.currentUid().orEmpty(),
                 userEmail = authRepo.currentEmail().orEmpty(),
                 localDeviceId = devId,
+                role = resolvedRole,
                 signalingUrl = savedWss,
-                apiBaseUrl = savedApi
+                apiBaseUrl = savedApi,
+                isScreenMirrorArmed = RemoteScreenShareService.activeProjection != null
             )
         }
         RemoteSessionService.onScreenShareConsentApproved = onRequestRemoteScreenShare
         if (signedIn) {
-            val devices = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-            ServerState.updateRemote { it.copy(devices = devices) }
+            if (resolvedRole == RemoteRole.CONTROLLER) {
+                val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
+                    .filter { it.role == RemoteRole.MANAGED.wireValue }
+                ServerState.updateRemote { it.copy(devices = devs) }
+            }
             if (savedWss.isNotBlank()) {
                 runCatching {
                     ContextCompat.startForegroundService(
@@ -229,29 +236,29 @@ fun AirLinkApp(
         }
     }
 
-    // Remote Session / Screen / Camera Consent Prompt
-    remote.pendingConsent?.let { prompt ->
-        val title = when (prompt.requestType) {
-            "screen_view" -> "Allow Screen Viewing?"
-            "camera_view" -> "Allow Camera Access?"
-            else -> "Allow Device Connection?"
+    // Helper: Connect automatically to primary child phone or prompt user
+    fun connectOrOpenChild(toolIndex: Int, autoActionOp: String? = null) {
+        if (isRemoteConnected) {
+            autoActionOp?.let { RemoteSessionService.activeInstance?.sendControlCommand(it) }
+            activeControllerTool = toolIndex
+            showControllerOverlay = true
+            return
         }
-        val body = when (prompt.requestType) {
-            "screen_view" -> "'${prompt.fromDeviceId}' wants to view your phone screen. You can stop anytime."
-            "camera_view" -> "'${prompt.fromDeviceId}' requested ${prompt.extraDetail}. Privacy light stays active."
-            else -> "'${prompt.fromDeviceId}' (${prompt.fromClientType}) wants to connect to this device."
+        val children = remote.devices.filter { it.role == RemoteRole.MANAGED.wireValue }
+        val target = children.firstOrNull { it.isOnline } ?: children.firstOrNull()
+        if (target == null) {
+            pendingChildPairPrompt = true
+            return
         }
-        AlertDialog(
-            onDismissRequest = { RemoteSessionService.activeInstance?.respondToConsent(false) },
-            title = { Text(title) },
-            text = { Text(body) },
-            confirmButton = {
-                Button(onClick = { RemoteSessionService.activeInstance?.respondToConsent(true) }) { Text("Allow") }
-            },
-            dismissButton = {
-                TextButton(onClick = { RemoteSessionService.activeInstance?.respondToConsent(false) }) { Text("Decline") }
-            }
-        )
+        if (!remote.isStandbyActive) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+            )
+        }
+        RemoteSessionService.activeInstance?.initiateRemoteConnection(target.deviceId)
+        activeControllerTool = toolIndex
+        showControllerOverlay = true
     }
 
     // Visual Assistance Guidance Prompt
@@ -284,41 +291,58 @@ fun AirLinkApp(
         )
     }
 
-    // Shared Modal Dialogs
-    if (showConnectModal) {
-        ConnectByCodeDialog(
-            registryRepo = registryRepo,
-            onDismiss = { showConnectModal = false },
-            onOpenAccount = {
-                showConnectModal = false
-                showAccountModal = true
+    if (pendingChildPairPrompt) {
+        AlertDialog(
+            onDismissRequest = { pendingChildPairPrompt = false },
+            title = { Text("Set Up Child Phone First") },
+            text = {
+                Text(
+                    "1. Install AirLink on your Child phone.\n" +
+                        "2. Choose 'Child Phone' on the welcome screen and Sign In with ${remote.userEmail.ifBlank { "the same email" }}.\n" +
+                        "3. Allow the 1-time permissions there — then tap Refresh here!"
+                )
             },
-            onConnected = {
-                showConnectModal = false
-                showControllerOverlay = true
-                activeControllerTool = 0
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                    onClick = {
+                        pendingChildPairPrompt = false
+                        scope.launch {
+                            val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
+                                .filter { it.role == RemoteRole.MANAGED.wireValue }
+                            ServerState.updateRemote { it.copy(devices = devs) }
+                            RemoteSessionService.activeInstance?.refreshOnlinePeers()
+                        }
+                    }
+                ) { Text("Refresh Child Devices") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingChildPairPrompt = false
+                    showPairingCodeModal = true
+                }) { Text("Enter Cloud Code") }
             }
         )
     }
-    if (showAccountModal) {
-        AccountAuthDialog(
-            authRepo = authRepo,
+
+    // Shared Modal Dialogs (100% Cloud — Zero Port/IP UI!)
+    if (showPairingCodeModal) {
+        CloudCodeLinkDialog(
             registryRepo = registryRepo,
-            onDismiss = { showAccountModal = false }
+            onDismiss = { showPairingCodeModal = false }
         )
     }
     if (showPermissionsModal) {
         PermissionsDialog(
+            refreshTick = permRefreshTick,
             onRequestCameraMic = onRequestCameraMicPermissions,
             onRequestMedia = onRequestMediaPermissions,
+            onArmScreenMirror = onArmChildScreenMirror,
             onDismiss = { showPermissionsModal = false }
         )
     }
-    if (showQrModal) {
-        LocalCodeAndQrDialog(onDismiss = { showQrModal = false })
-    }
     if (showReliabilityModal) {
-        ReliabilityDialog(onDismiss = { showReliabilityModal = false })
+        ReliabilityDialog(refreshTick = permRefreshTick, onDismiss = { showReliabilityModal = false })
     }
     if (showProModal) {
         SubscriptionDialog(billingManager = billingManager, onDismiss = { showProModal = false })
@@ -328,7 +352,7 @@ fun AirLinkApp(
     }
     if (showNotificationsModal) {
         NotificationsViewerDialog(
-            isConnectedRemote = localPeer.isConnected || isRemoteConnected,
+            isConnectedRemote = isRemoteConnected,
             onDismiss = { showNotificationsModal = false }
         )
     }
@@ -345,149 +369,383 @@ fun AirLinkApp(
 
     val containerBg = if (isDarkMode) MaterialTheme.colorScheme.background else SoftBgLight
 
-    Scaffold(
-        containerColor = containerBg,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        bottomBar = {
-            NavigationBar(
-                containerColor = if (isDarkMode) MaterialTheme.colorScheme.surface else Color.White,
-                tonalElevation = 4.dp
-            ) {
-                val navColors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = BrandBlue,
-                    selectedTextColor = BrandBlue,
-                    indicatorColor = BrandBlue.copy(alpha = 0.12f)
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = {
-                        selectedTab = 0
-                        showControllerOverlay = false
-                    },
-                    icon = { Icon(Icons.Default.PhoneAndroid, contentDescription = "Device") },
-                    label = { Text("Device") },
-                    colors = navColors
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = {
-                        selectedTab = 1
-                        showControllerOverlay = false
-                    },
-                    icon = { Icon(Icons.Default.Wifi, contentDescription = "Connect") },
-                    label = { Text("Connect") },
-                    colors = navColors
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = {
-                        selectedTab = 2
-                        showControllerOverlay = false
-                    },
-                    icon = { Icon(Icons.Default.Folder, contentDescription = "Files") },
-                    label = { Text("Files") },
-                    colors = navColors
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 3,
-                    onClick = {
-                        selectedTab = 3
-                        showControllerOverlay = false
-                    },
-                    icon = { Icon(Icons.Default.Person, contentDescription = "My") },
-                    label = { Text("My") },
-                    colors = navColors
-                )
-            }
+    // STRICT ROLE SEPARATION:
+    // 1. Not Signed In -> Role-choice Welcome + Cloud Login Screen
+    // 2. Signed In as Child (MANAGED) -> Dedicated 1-Time Child Permissions Setup & Protected Status Screen
+    // 3. Signed In as Parent (CONTROLLER) -> Full Parental Control Dashboard (Zero Port/IP UI)
+    if (!remote.isSignedIn) {
+        Surface(modifier = Modifier.fillMaxSize(), color = containerBg) {
+            AuthOnboardingScreen(
+                authRepo = authRepo,
+                registryRepo = registryRepo,
+                remotePrefs = remotePrefs,
+                isDarkMode = isDarkMode,
+                onOpenCloudSetup = { showCloudSetupModal = true },
+                onOpenUpdate = {
+                    AppUpdateManager.checkForUpdates(silent = false)
+                    showUpdateModal = true
+                }
+            )
         }
-    ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            val isChildSessionActive = localPeer.isConnected || isRemoteConnected
-            if (showControllerOverlay && isChildSessionActive) {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding(),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+    } else if (remote.role == RemoteRole.MANAGED) {
+        Surface(modifier = Modifier.fillMaxSize(), color = containerBg) {
+            ChildProtectedSetupScreen(
+                refreshTick = permRefreshTick,
+                authRepo = authRepo,
+                remotePrefs = remotePrefs,
+                isDarkMode = isDarkMode,
+                onRequestCameraMic = onRequestCameraMicPermissions,
+                onRequestMedia = onRequestMediaPermissions,
+                onArmScreenMirror = onArmChildScreenMirror,
+                onOpenUpdate = {
+                    AppUpdateManager.checkForUpdates(silent = false)
+                    showUpdateModal = true
+                }
+            )
+        }
+    } else {
+        Scaffold(
+            containerColor = containerBg,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                NavigationBar(
+                    containerColor = if (isDarkMode) MaterialTheme.colorScheme.surface else Color.White,
+                    tonalElevation = 4.dp
                 ) {
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            TextButton(onClick = { showControllerOverlay = false }) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
-                                Spacer(Modifier.size(4.dp))
-                                Text("Back to Device")
+                    val navColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = BrandBlue,
+                        selectedTextColor = BrandBlue,
+                        indicatorColor = BrandBlue.copy(alpha = 0.12f)
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = {
+                            selectedTab = 0
+                            showControllerOverlay = false
+                        },
+                        icon = { Icon(Icons.Default.PhoneAndroid, contentDescription = "Device") },
+                        label = { Text("Device") },
+                        colors = navColors
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = {
+                            selectedTab = 1
+                            showControllerOverlay = false
+                        },
+                        icon = { Icon(Icons.Default.Devices, contentDescription = "Devices") },
+                        label = { Text("Connect") },
+                        colors = navColors
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = {
+                            selectedTab = 2
+                            showControllerOverlay = false
+                        },
+                        icon = { Icon(Icons.Default.Folder, contentDescription = "Files") },
+                        label = { Text("Files") },
+                        colors = navColors
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 3,
+                        onClick = {
+                            selectedTab = 3
+                            showControllerOverlay = false
+                        },
+                        icon = { Icon(Icons.Default.Person, contentDescription = "My") },
+                        label = { Text("My") },
+                        colors = navColors
+                    )
+                }
+            }
+        ) { padding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+            ) {
+                val showActiveWorkspace = showControllerOverlay &&
+                    (isRemoteConnected || remote.phase == RemotePhase.NEGOTIATING_WEBRTC || remote.connectedPeerId.isNotBlank())
+                if (showActiveWorkspace) {
+                    val connectedChildName = remote.devices
+                        .firstOrNull { it.deviceId == remote.connectedPeerId }
+                        ?.deviceName
+                        ?: "Child Phone"
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding(),
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                TextButton(onClick = { showControllerOverlay = false }) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
+                                    Spacer(Modifier.size(4.dp))
+                                    Text("Back to Device")
+                                }
+                                Text(connectedChildName, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            Text(
-                                if (localPeer.isConnected) localPeer.deviceName else "Remote Device",
-                                fontWeight = FontWeight.Bold
+                        }
+                        item {
+                            DeviceControllerWorkspace(
+                                initialTool = activeControllerTool,
+                                onPickFilesToSend = onPickFilesToSend
                             )
                         }
                     }
-                    item {
-                        DeviceControllerWorkspace(
-                            initialTool = activeControllerTool,
+                } else {
+                    when (selectedTab) {
+                        0 -> ParentDeviceHomeTab(
+                            isDarkMode = isDarkMode,
+                            onConnectOrOpenTool = { tool, op -> connectOrOpenChild(tool, op) },
+                            onOpenPairingCode = { showPairingCodeModal = true },
+                            onOpenNotifications = { showNotificationsModal = true },
+                            onOpenPro = { showProModal = true },
+                            onOpenReliability = { showReliabilityModal = true },
+                            onGoToConnectTab = { selectedTab = 1 },
+                            onGoToFilesTab = { selectedTab = 2 },
                             onPickFilesToSend = onPickFilesToSend
+                        )
+                        1 -> ParentConnectTab(
+                            registryRepo = registryRepo,
+                            onOpenPairingCode = { showPairingCodeModal = true },
+                            onConnectChild = { childId ->
+                                if (!remote.isStandbyActive) {
+                                    ContextCompat.startForegroundService(
+                                        context,
+                                        Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+                                    )
+                                }
+                                RemoteSessionService.activeInstance?.initiateRemoteConnection(childId)
+                                activeControllerTool = 0
+                                showControllerOverlay = true
+                            }
+                        )
+                        2 -> LocalFilesAndMediaTab()
+                        3 -> ParentProfileTab(
+                            authRepo = authRepo,
+                            remotePrefs = remotePrefs,
+                            isDarkMode = isDarkMode,
+                            onToggleDarkMode = onToggleDarkMode,
+                            onOpenPro = { showProModal = true },
+                            onGoToConnect = { selectedTab = 1 },
+                            onOpenReliability = { showReliabilityModal = true },
+                            onOpenAdvanced = { showAdvancedModal = true },
+                            onOpenUpdate = {
+                                AppUpdateManager.checkForUpdates(silent = false)
+                                showUpdateModal = true
+                            }
                         )
                     }
                 }
-            } else {
-                when (selectedTab) {
-                    0 -> DeviceHomeTab(
-                        isDarkMode = isDarkMode,
-                        onOpenController = { tool ->
-                            activeControllerTool = tool
-                            showControllerOverlay = true
-                        },
-                        onOpenConnectModal = { showConnectModal = true },
-                        onOpenPermissions = { showPermissionsModal = true },
-                        onOpenQr = { showQrModal = true },
-                        onOpenReliability = { showReliabilityModal = true },
-                        onOpenPro = { showProModal = true },
-                        onOpenNotifications = { showNotificationsModal = true },
-                        onGoToConnectTab = { selectedTab = 1 },
-                        onGoToFilesTab = { selectedTab = 2 },
-                        onRequestScreenMirror = onRequestScreenMirror,
-                        onRequestCameraMicPermissions = onRequestCameraMicPermissions,
-                        onPickFilesToSend = onPickFilesToSend
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuthOnboardingScreen(
+    authRepo: FirebaseAuthRepository,
+    registryRepo: DeviceRegistryRepository,
+    remotePrefs: android.content.SharedPreferences,
+    isDarkMode: Boolean,
+    onOpenCloudSetup: () -> Unit,
+    onOpenUpdate: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val uiState by ServerState.state.collectAsState()
+    val remote = uiState.remote
+    val updateState by AppUpdateManager.state.collectAsState()
+
+    var chosenRole by remember { mutableStateOf(remote.role) }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        brush = Brush.verticalGradient(listOf(Color(0xFF3352D8), BrandIndigo)),
+                        shape = RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp)
                     )
-                    1 -> ConnectDevicesTab(
-                        discoveryManager = discoveryManager,
-                        registryRepo = registryRepo,
-                        onOpenAccount = { showAccountModal = true },
-                        onOpenCloudSetup = { showCloudSetupModal = true },
-                        onOpenConnectCode = { showConnectModal = true },
-                        onOpenQr = { showQrModal = true },
-                        onOpenReliability = { showReliabilityModal = true },
-                        onOpenController = { tool ->
-                            activeControllerTool = tool
-                            showControllerOverlay = true
-                        }
+                    .statusBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 22.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("AirLink Cloud", color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Remote Camera, Mic & Screen Care over 4G/5G/Wi-Fi",
+                        color = Color.White.copy(alpha = 0.88f),
+                        style = MaterialTheme.typography.bodySmall
                     )
-                    2 -> LocalFilesAndMediaTab()
-                    3 -> MyProfileTab(
-                        authRepo = authRepo,
-                        isDarkMode = isDarkMode,
-                        onToggleDarkMode = onToggleDarkMode,
-                        onOpenAccount = { showAccountModal = true },
-                        onOpenPro = { showProModal = true },
-                        onGoToConnect = { selectedTab = 1 },
-                        onOpenQr = { showQrModal = true },
-                        onOpenPermissions = { showPermissionsModal = true },
-                        onOpenReliability = { showReliabilityModal = true },
-                        onOpenAdvanced = { showAdvancedModal = true },
-                        onOpenUpdate = {
-                            AppUpdateManager.checkForUpdates(silent = false)
-                            showUpdateModal = true
+                }
+            }
+        }
+
+        // Step 1: Pick Role Clearly (Parent vs Child)
+        item {
+            Column(modifier = Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("1. Choose This Phone's Role", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    RoleChoiceCard(
+                        title = "Parent Phone",
+                        subtitle = "Control & view child phone",
+                        icon = Icons.Default.Devices,
+                        selected = chosenRole == RemoteRole.CONTROLLER,
+                        modifier = Modifier.weight(1f),
+                        onClick = { chosenRole = RemoteRole.CONTROLLER }
+                    )
+                    RoleChoiceCard(
+                        title = "Child Phone",
+                        subtitle = "1-time setup on target phone",
+                        icon = Icons.Default.Shield,
+                        selected = chosenRole == RemoteRole.MANAGED,
+                        modifier = Modifier.weight(1f),
+                        onClick = { chosenRole = RemoteRole.MANAGED }
+                    )
+                }
+            }
+        }
+
+        // Step 2: Sign In or Create Account
+        item {
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                WhiteGroupCard(isDarkMode = isDarkMode) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            if (chosenRole == RemoteRole.MANAGED) "2. Sign In on Child Phone"
+                            else "2. Sign In on Parent Phone",
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            "Use the same Email & Password on your Child phone and Parent phone to link them automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = email,
+                            onValueChange = { email = it },
+                            label = { Text("Email") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("Password (min 6 chars)") },
+                            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                TextButton(onClick = { showPassword = !showPassword }) {
+                                    Text(if (showPassword) "Hide" else "Show")
+                                }
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (remote.errorMessage.isNotBlank()) {
+                            Text(remote.errorMessage, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                         }
+
+                        suspend fun completeAuthSuccess(uid: String) {
+                            remotePrefs.edit().putString("device_role", chosenRole.wireValue).apply()
+                            ServerState.updateRemote {
+                                it.copy(
+                                    isSignedIn = true,
+                                    uid = uid,
+                                    userEmail = authRepo.currentEmail().orEmpty(),
+                                    role = chosenRole,
+                                    errorMessage = ""
+                                )
+                            }
+                            registryRepo.registerCurrentDevice(chosenRole)
+                            if (chosenRole == RemoteRole.CONTROLLER) {
+                                val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
+                                    .filter { it.role == RemoteRole.MANAGED.wireValue }
+                                ServerState.updateRemote { it.copy(devices = devs) }
+                            }
+                            val wss = remote.signalingUrl.ifBlank { BuildConfig.REMOTE_SIGNALING_WSS_URL }
+                            if (wss.isNotBlank()) {
+                                runCatching {
+                                    ContextCompat.startForegroundService(
+                                        context,
+                                        Intent(context, RemoteSessionService::class.java).apply {
+                                            action = RemoteSessionService.ACTION_START_STANDBY
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(
+                                enabled = !isBusy && remote.isFirebaseConfigured && email.isNotBlank() && password.length >= 6,
+                                colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    isBusy = true
+                                    scope.launch {
+                                        authRepo.signIn(email, password).onSuccess { uid ->
+                                            completeAuthSuccess(uid)
+                                        }.onFailure { err ->
+                                            ServerState.updateRemote { it.copy(errorMessage = err.message ?: "Sign in failed") }
+                                        }
+                                        isBusy = false
+                                    }
+                                }
+                            ) { Text(if (isBusy) "Signing In..." else "Sign In") }
+
+                            OutlinedButton(
+                                enabled = !isBusy && remote.isFirebaseConfigured && email.isNotBlank() && password.length >= 6,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    isBusy = true
+                                    scope.launch {
+                                        authRepo.signUp(email, password).onSuccess { uid ->
+                                            completeAuthSuccess(uid)
+                                        }.onFailure { err ->
+                                            ServerState.updateRemote { it.copy(errorMessage = err.message ?: "Registration failed") }
+                                        }
+                                        isBusy = false
+                                    }
+                                }
+                            ) { Text("Create Account") }
+                        }
+
+                        if (!remote.isFirebaseConfigured) {
+                            OutlinedButton(onClick = onOpenCloudSetup, modifier = Modifier.fillMaxWidth()) {
+                                Text("Configure Cloud Backend")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                WhiteGroupCard(isDarkMode = isDarkMode) {
+                    MenuRowItem(
+                        icon = Icons.Default.Refresh,
+                        title = "Check for App Updates",
+                        trailingText = if (updateState.updateAvailable) "New!" else "V${BuildConfig.VERSION_NAME}",
+                        onClick = onOpenUpdate
                     )
                 }
             }
@@ -496,187 +754,304 @@ fun AirLinkApp(
 }
 
 @Composable
-private fun DeviceHomeTab(
+private fun RoleChoiceCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = if (selected) BrandBlue else Color.White,
+        shadowElevation = 2.dp,
+        modifier = modifier.border(
+            width = if (selected) 0.dp else 1.dp,
+            color = Color(0xFFE5EAF3),
+            shape = RoundedCornerShape(16.dp)
+        )
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = if (selected) Color.White else BrandBlue,
+                modifier = Modifier.size(26.dp)
+            )
+            Text(
+                title,
+                fontWeight = FontWeight.Bold,
+                color = if (selected) Color.White else Color(0xFF111827),
+                style = MaterialTheme.typography.titleSmall
+            )
+            Text(
+                subtitle,
+                color = if (selected) Color.White.copy(alpha = 0.85f) else Color(0xFF4B5563),
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+    }
+}
+
+/**
+ * Dedicated Child Phone Screen:
+ * Only shows 1-Time Permissions Setup + Protected Standby Status. No parent controls or port/IP UI!
+ */
+@Composable
+private fun ChildProtectedSetupScreen(
+    refreshTick: Int,
+    authRepo: FirebaseAuthRepository,
+    remotePrefs: android.content.SharedPreferences,
     isDarkMode: Boolean,
-    onOpenController: (Int) -> Unit,
-    onOpenConnectModal: () -> Unit,
-    onOpenPermissions: () -> Unit,
-    onOpenQr: () -> Unit,
-    onOpenReliability: () -> Unit,
-    onOpenPro: () -> Unit,
+    onRequestCameraMic: () -> Unit,
+    onRequestMedia: () -> Unit,
+    onArmScreenMirror: () -> Unit,
+    onOpenUpdate: () -> Unit
+) {
+    val context = LocalContext.current
+    val uiState by ServerState.state.collectAsState()
+    val remote = uiState.remote
+    val updateState by AppUpdateManager.state.collectAsState()
+
+    val hasCam = remember(refreshTick) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    }
+    val hasMic = remember(refreshTick) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    }
+    val hasOverlay = remember(refreshTick) { Settings.canDrawOverlays(context) }
+    val hasMedia = remember(refreshTick) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+    val hasBattery = remember(refreshTick) {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+    val notifEnabled = remember(refreshTick) { NotificationSyncService.isEnabled(context) }
+    val screenArmed = remote.isScreenMirrorArmed || RemoteScreenShareService.activeProjection != null
+
+    val isParentControllingNow =
+        remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        brush = Brush.verticalGradient(listOf(Color(0xFF0CA678), Color(0xFF087F5B))),
+                        shape = RoundedCornerShape(bottomStart = 26.dp, bottomEnd = 26.dp)
+                    )
+                    .statusBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 20.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Child Phone · Protected", color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                            Text("${Build.MANUFACTURER} ${Build.MODEL}".trim() + " · ${remote.userEmail}", color = Color.White.copy(alpha = 0.88f), style = MaterialTheme.typography.bodySmall)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.White.copy(alpha = 0.2f)
+                        ) {
+                            Text(
+                                when {
+                                    isParentControllingNow -> "Parent Live"
+                                    remote.isStandbyActive -> "Online"
+                                    else -> "Offline"
+                                },
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        "Finish the 1-time permissions below. After that, the Parent phone can connect anytime without prompting here.",
+                        color = Color.White.copy(alpha = 0.9f),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        }
+
+        // 1-Time Child Permissions Setup Card
+        item {
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                WhiteGroupCard(isDarkMode = isDarkMode) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("One-Time Child Setup", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+
+                        PermissionCheckLine("1. Camera (Rear & Front)", hasCam, onRequestCameraMic)
+                        PermissionCheckLine("2. Microphone (One-Way Audio)", hasMic, onRequestCameraMic)
+                        PermissionCheckLine("3. Background Camera/Mic (Overlay)", hasOverlay) {
+                            context.startActivity(
+                                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                            )
+                        }
+                        PermissionCheckLine("4. Photos, Videos & Files", hasMedia, onRequestMedia)
+                        PermissionCheckLine("5. Unrestricted Battery (Stay Online)", hasBattery) {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                        }
+                        PermissionCheckLine(
+                            label = "6. Screen Mirroring Guard (Until Reboot)",
+                            granted = screenArmed,
+                            buttonText = "Enable Once",
+                            onAllow = onArmScreenMirror
+                        )
+                        if (NotificationSyncService.isSupported()) {
+                            PermissionCheckLine("7. Notification Sync (Play Build)", notifEnabled) {
+                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Standby & Maintenance Card
+        item {
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                WhiteGroupCard(isDarkMode = isDarkMode) {
+                    MenuSwitchItem(
+                        icon = Icons.Default.Shield,
+                        title = "Keep Online for Parent Control",
+                        checked = remote.isStandbyActive,
+                        onCheckedChange = { enable ->
+                            val intent = Intent(context, RemoteSessionService::class.java).apply {
+                                action = if (enable) RemoteSessionService.ACTION_START_STANDBY else RemoteSessionService.ACTION_STOP
+                            }
+                            if (enable) ContextCompat.startForegroundService(context, intent) else context.startService(intent)
+                        }
+                    )
+                    RowDivider()
+                    MenuRowItem(
+                        icon = Icons.Default.Refresh,
+                        title = "Check for Updates",
+                        trailingText = if (updateState.updateAvailable) "New!" else "V${BuildConfig.VERSION_NAME}",
+                        onClick = onOpenUpdate
+                    )
+                }
+            }
+        }
+
+        // Sign Out Pill
+        item {
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (isDarkMode) MaterialTheme.colorScheme.surface else Color.White,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, Color(0xFFE5EAF3), RoundedCornerShape(999.dp))
+                        .clickable {
+                            context.startService(Intent(context, RemoteScreenShareService::class.java).apply { action = RemoteScreenShareService.ACTION_STOP })
+                            context.startService(Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_STOP })
+                            remotePrefs.edit().remove("device_role").apply()
+                            authRepo.signOut()
+                            ServerState.updateRemote { it.copy(isSignedIn = false, uid = "", userEmail = "", devices = emptyList(), isScreenMirrorArmed = false) }
+                        }
+                ) {
+                    Box(modifier = Modifier.padding(vertical = 15.dp), contentAlignment = Alignment.Center) {
+                        Text("Sign Out", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParentDeviceHomeTab(
+    isDarkMode: Boolean,
+    onConnectOrOpenTool: (Int, String?) -> Unit,
+    onOpenPairingCode: () -> Unit,
     onOpenNotifications: () -> Unit,
+    onOpenPro: () -> Unit,
+    onOpenReliability: () -> Unit,
     onGoToConnectTab: () -> Unit,
     onGoToFilesTab: () -> Unit,
-    onRequestScreenMirror: () -> Unit,
-    onRequestCameraMicPermissions: () -> Unit,
     onPickFilesToSend: ((List<Uri>) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     val uiState by ServerState.state.collectAsState()
-    val localPeer by LocalPeerSessionManager.state.collectAsState()
     val remote = uiState.remote
     val isRemoteConnected =
         remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
-    val isControllingOther = localPeer.isConnected || isRemoteConnected
 
-    val privacyPrefs = remember { NotificationPrivacyPrefs(context) }
-    var privacyConfig by remember { mutableStateOf(privacyPrefs.load()) }
+    val managedChildren = remember(remote.devices) {
+        remote.devices.filter { it.role == RemoteRole.MANAGED.wireValue }
+    }
+    val selectedChild = managedChildren.firstOrNull { it.deviceId == remote.connectedPeerId }
+        ?: managedChildren.firstOrNull { it.isOnline }
+        ?: managedChildren.firstOrNull()
+
+    val headerTitle = selectedChild?.deviceName ?: "No Child Device Linked"
+    val headerStatus = when {
+        isRemoteConnected -> "${remote.phase.label} · ${remote.activeIceCandidateType.ifBlank { "WebRTC Live" }}"
+        remote.phase == RemotePhase.NEGOTIATING_WEBRTC -> "Connecting to Child Phone..."
+        selectedChild != null && selectedChild.isOnline -> "Child Phone Online · Tap to Connect"
+        selectedChild != null -> "Child Phone Saved · Tap Connect"
+        else -> "Sign in as 'Child Phone' on target device"
+    }
 
     var showDevicePicker by remember { mutableStateOf(false) }
-    var showHostCameraDialog by remember { mutableStateOf(false) }
-    var showClipboardDialog by remember { mutableStateOf(false) }
-    var showHostOrConnectPrompt by remember { mutableStateOf<String?>(null) }
-
-    val missingPermissionsCount = countMissingPermissions(context)
-    val localCode = remember(uiState.isRunning, uiState.serverUrl, uiState.pin) {
-        if (uiState.isRunning) LocalConnectionCode.encode(uiState.serverUrl, uiState.pin).orEmpty() else ""
-    }
-
-    val headerDeviceTitle = when {
-        localPeer.isConnected -> localPeer.deviceName.ifBlank { "Child Device" }
-        isRemoteConnected -> remote.devices.firstOrNull { it.deviceId == remote.connectedPeerId }?.deviceName ?: "Remote Phone"
-        else -> "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-    }
-    val headerStatusText = when {
-        localPeer.isConnected -> "Battery ${localPeer.batteryPercent}% · ${if (localPeer.connectionHealthy) "Wi-Fi Live" else "Reconnecting..."}"
-        isRemoteConnected -> remote.phase.label
-        uiState.isRunning -> "Wi-Fi Ready · PIN ${uiState.pin}"
-        remote.isStandbyActive -> "Cloud Standby Active"
-        else -> "Tap Share or + to Connect"
-    }
 
     if (showDevicePicker) {
         AlertDialog(
             onDismissRequest = { showDevicePicker = false },
-            title = { Text("Select Active Device") },
+            title = { Text("Child Devices") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Switch between controlling a Child Phone or managing this phone.",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    if (localPeer.isConnected) {
-                        OutlinedButton(
-                            onClick = {
-                                LocalPeerSessionManager.disconnect()
-                                showDevicePicker = false
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text("Disconnect ${localPeer.deviceName}") }
-                    } else if (isRemoteConnected) {
+                    if (isRemoteConnected) {
                         OutlinedButton(
                             onClick = {
                                 RemoteSessionService.activeInstance?.disconnectPeerSession()
                                 showDevicePicker = false
                             },
                             modifier = Modifier.fillMaxWidth()
-                        ) { Text("Disconnect Remote Session") }
+                        ) { Text("Disconnect ${selectedChild?.deviceName ?: "Child"}") }
                     }
-                    Button(
-                        onClick = {
-                            showDevicePicker = false
-                            onOpenConnectModal()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue)
-                    ) { Text("+ Connect to Another Device") }
+                    managedChildren.forEach { child ->
+                        Button(
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
+                            onClick = {
+                                showDevicePicker = false
+                                RemoteSessionService.activeInstance?.initiateRemoteConnection(child.deviceId)
+                                onConnectOrOpenTool(0, null)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("${child.deviceName} (${if (child.isOnline) "Online" else "Offline"})")
+                        }
+                    }
                     OutlinedButton(
                         onClick = {
                             showDevicePicker = false
-                            onGoToConnectTab()
+                            onOpenPairingCode()
                         },
                         modifier = Modifier.fillMaxWidth()
-                    ) { Text("View All Linked & Nearby Devices") }
+                    ) { Text("+ Link Child via 8-Char Cloud Code") }
                 }
             },
             confirmButton = { TextButton(onClick = { showDevicePicker = false }) { Text("Close") } }
-        )
-    }
-
-    showHostOrConnectPrompt?.let { actionName ->
-        AlertDialog(
-            onDismissRequest = { showHostOrConnectPrompt = null },
-            title = { Text(actionName) },
-            text = {
-                Text("Connect to a child phone first, or start sharing this phone's $actionName for your PC/Parent phone.")
-            },
-            confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                    onClick = {
-                        showHostOrConnectPrompt = null
-                        onOpenConnectModal()
-                    }
-                ) { Text("Connect Child Phone") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    val requested = showHostOrConnectPrompt
-                    showHostOrConnectPrompt = null
-                    when (requested) {
-                        "Remote Camera" -> showHostCameraDialog = true
-                        "Screen Mirroring" -> {
-                            if (uiState.isScreenMirroring) {
-                                context.startService(Intent(context, ScreenMirrorService::class.java).apply { action = ScreenMirrorService.ACTION_STOP })
-                            } else {
-                                if (!uiState.isRunning) {
-                                    ContextCompat.startForegroundService(context, Intent(context, LocalServerService::class.java))
-                                }
-                                onRequestScreenMirror()
-                            }
-                        }
-                        "One-Way Audio" -> {
-                            val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                                PackageManager.PERMISSION_GRANTED
-                            if (!hasMic) {
-                                onRequestCameraMicPermissions()
-                            } else if (uiState.isMicOnlyActive) {
-                                context.startService(Intent(context, LocalCameraService::class.java).apply { action = LocalCameraService.ACTION_STOP })
-                            } else {
-                                if (!uiState.isRunning) {
-                                    ContextCompat.startForegroundService(context, Intent(context, LocalServerService::class.java))
-                                }
-                                ContextCompat.startForegroundService(
-                                    context,
-                                    Intent(context, LocalCameraService::class.java).apply { action = LocalCameraService.ACTION_START_MIC_ONLY }
-                                )
-                            }
-                        }
-                    }
-                }) { Text("Share This Phone") }
-            }
-        )
-    }
-
-    if (showHostCameraDialog) {
-        HostCameraDialog(
-            onRequestCameraMicPermissions = onRequestCameraMicPermissions,
-            onDismiss = { showHostCameraDialog = false }
-        )
-    }
-
-    if (showClipboardDialog) {
-        var clipText by remember { mutableStateOf(ClipboardHelper.readClipboardText(context)) }
-        AlertDialog(
-            onDismissRequest = { showClipboardDialog = false },
-            title = { Text("Shared Clipboard") },
-            text = {
-                OutlinedTextField(
-                    value = clipText,
-                    onValueChange = { clipText = it },
-                    label = { Text("Phone Clipboard") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(onClick = {
-                    if (localPeer.isConnected) LocalPeerSessionManager.pushClipboard(clipText)
-                    else ClipboardHelper.setClipboardText(context, clipText)
-                    Toast.makeText(context, "Clipboard updated", Toast.LENGTH_SHORT).show()
-                    showClipboardDialog = false
-                }) { Text("Sync") }
-            },
-            dismissButton = { TextButton(onClick = { showClipboardDialog = false }) { Text("Cancel") } }
         )
     }
 
@@ -685,7 +1060,7 @@ private fun DeviceHomeTab(
         contentPadding = PaddingValues(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Curved Royal Blue Header (Matches reference screenshot 2)
+        // Curved Royal Blue Header
         item {
             Box(
                 modifier = Modifier
@@ -722,17 +1097,21 @@ private fun DeviceHomeTab(
                             Column {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        headerDeviceTitle,
+                                        headerTitle,
                                         color = Color.White,
                                         fontWeight = FontWeight.Bold,
-                                        style = MaterialTheme.typography.titleMedium
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Switch Device", tint = Color.White)
+                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Switch Child", tint = Color.White)
                                 }
                                 Text(
-                                    headerStatusText,
+                                    headerStatus,
                                     color = Color.White.copy(alpha = 0.86f),
-                                    style = MaterialTheme.typography.bodySmall
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -740,22 +1119,24 @@ private fun DeviceHomeTab(
                             IconButton(onClick = onOpenNotifications) {
                                 Icon(Icons.Default.Notifications, contentDescription = "Alerts", tint = Color.White)
                             }
-                            IconButton(onClick = onOpenConnectModal) {
-                                Icon(Icons.Default.Add, contentDescription = "Add Device", tint = Color.White)
+                            IconButton(onClick = onOpenPairingCode) {
+                                Icon(Icons.Default.Add, contentDescription = "Link Child Code", tint = Color.White)
                             }
                         }
                     }
 
-                    // Blue Status / Quick Link Card inside header
+                    // Primary Connect / Open Workspace Pill
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(14.dp),
                         color = Color.White.copy(alpha = 0.16f),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                if (isControllingOther) onOpenController(0)
-                                else if (uiState.isRunning) onOpenQr()
-                                else onOpenConnectModal()
+                                if (selectedChild != null) {
+                                    onConnectOrOpenTool(0, null)
+                                } else {
+                                    onGoToConnectTab()
+                                }
                             }
                     ) {
                         Row(
@@ -768,9 +1149,9 @@ private fun DeviceHomeTab(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = when {
-                                        isControllingOther -> "Live Link Active · Open Full Controller"
-                                        uiState.isRunning -> "Code: $localCode · PC PIN: ${uiState.pin}"
-                                        else -> "Connect by Email or Connection Code"
+                                        isRemoteConnected -> "Live Cloud Link Active · Open Remote Tools"
+                                        selectedChild != null -> "Connect to ${selectedChild.deviceName}"
+                                        else -> "Link Your Child Phone by Email"
                                     },
                                     color = Color.White,
                                     fontWeight = FontWeight.SemiBold,
@@ -778,26 +1159,22 @@ private fun DeviceHomeTab(
                                 )
                                 Text(
                                     text = when {
-                                        isControllingOther -> "Tap for Live Camera, Screen Mirror & Files"
-                                        uiState.isRunning -> uiState.serverUrl
-                                        else -> "Turn on sharing below or tap + to control a phone"
+                                        isRemoteConnected -> "Camera, Screen Mirror, One-Way Audio & Files Ready"
+                                        selectedChild != null -> "1-tap remote control over 4G/5G/Wi-Fi"
+                                        else -> "Open Child Phone & Sign In with ${remote.userEmail}"
                                     },
                                     color = Color.White.copy(alpha = 0.85f),
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }
-                            Icon(
-                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = Color.White
-                            )
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Color.White)
                         }
                     }
                 }
             }
         }
 
-        // 3 Quick Hero Pastel Cards Card (Remote Camera, Screen Mirroring, One-Way Audio)
+        // 3 Hero Pastel Cards: Remote Camera, Screen Mirroring, One-Way Audio
         item {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 WhiteGroupCard(isDarkMode = isDarkMode) {
@@ -812,106 +1189,69 @@ private fun DeviceHomeTab(
                             icon = Icons.Default.Videocam,
                             bg = Color(0xFFD3F9D8),
                             tint = Color(0xFF0CA678),
-                            badge = if (uiState.isCameraActive || localPeer.isCameraActive) "LIVE" else null,
+                            badge = if (remote.isRemoteCameraActive) "LIVE" else null,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (isControllingOther) onOpenController(0)
-                            else showHostOrConnectPrompt = "Remote Camera"
+                            onConnectOrOpenTool(0, null)
                         }
                         HeroActionButton(
                             label = "Screen\nMirroring",
                             icon = Icons.Default.Cast,
                             bg = Color(0xFFFFF3BF),
                             tint = Color(0xFFF08C00),
-                            badge = if (uiState.isScreenMirroring || localPeer.isScreenStreamViewing) "LIVE" else null,
+                            badge = if (remote.isRemoteScreenActive) "LIVE" else null,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (isControllingOther) onOpenController(1)
-                            else showHostOrConnectPrompt = "Screen Mirroring"
+                            onConnectOrOpenTool(1, if (isRemoteConnected && !remote.isRemoteScreenActive) "request_screen_view" else null)
                         }
                         HeroActionButton(
                             label = "One-Way\nAudio",
                             icon = Icons.Default.Mic,
                             bg = Color(0xFFD0EBFF),
                             tint = Color(0xFF1C7ED6),
-                            badge = if (uiState.isMicOnlyActive || localPeer.isAudioListening) "ON" else null,
+                            badge = if (remote.isRemoteAudioOnlyActive) "ON" else null,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (localPeer.isConnected) {
-                                if (localPeer.isAudioListening || localPeer.isMicOnlyActive) {
-                                    LocalPeerSessionManager.stopOneWayAudio()
-                                } else {
-                                    LocalPeerSessionManager.startOneWayAudio()
-                                }
-                            } else if (isRemoteConnected) {
-                                onOpenController(0)
-                            } else {
-                                showHostOrConnectPrompt = "One-Way Audio"
-                            }
+                            val op = if (isRemoteConnected) {
+                                if (remote.isRemoteAudioOnlyActive) "stop_audio_view" else "request_audio_view"
+                            } else null
+                            onConnectOrOpenTool(0, op)
                         }
                     }
                 }
             }
         }
 
-        // Device Alerts Card (Matches "Device Alerts · Permissions missing [N]")
+        // Cloud Status Card
         item {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 WhiteGroupCard(isDarkMode = isDarkMode) {
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(onClick = onOpenPermissions)
+                            .clickable(onClick = onGoToConnectTab)
                             .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text("Device Alerts", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (missingPermissionsCount > 0) Color(0xFFFA5252) else BrandEmerald)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Child Connection Status", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                when {
+                                    isRemoteConnected -> "Connected to ${selectedChild?.deviceName ?: "Child"}"
+                                    selectedChild?.isOnline == true -> "${selectedChild.deviceName} is online on Cloud"
+                                    else -> "Child phones linked: ${managedChildren.size}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(if (missingPermissionsCount > 0) BrandAmber else BrandEmerald)
-                                )
-                                Text(
-                                    if (missingPermissionsCount > 0) "Permissions missing" else "All essential permissions granted",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (missingPermissionsCount > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(24.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFFFA5252)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text("$missingPermissionsCount", color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                                }
-                            } else {
-                                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = BrandEmerald, modifier = Modifier.size(20.dp))
-                            }
-                        }
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(if (isRemoteConnected || selectedChild?.isOnline == true) BrandEmerald else BrandAmber)
+                        )
                     }
                 }
             }
@@ -919,83 +1259,36 @@ private fun DeviceHomeTab(
 
         // Section 1: Files & Media Management
         item {
-            SectionMenuBlock(title = "Files & Media Management", isDarkMode = isDarkMode) {
-                MenuRowItem(Icons.Default.Upload, "Send Files to Device") {
-                    if (localPeer.isConnected) {
-                        onPickFilesToSend { uris -> uris.forEach { LocalPeerSessionManager.uploadUri(context, it) } }
-                    } else if (isRemoteConnected) {
+            SectionMenuBlock(title = "Child Files & Media", isDarkMode = isDarkMode) {
+                MenuRowItem(Icons.Default.Upload, "Send Files to Child Phone") {
+                    if (isRemoteConnected) {
                         onPickFilesToSend { uris -> uris.forEach { RemoteSessionService.activeInstance?.uploadUriRemotely(it) } }
                     } else {
-                        onOpenConnectModal()
+                        onConnectOrOpenTool(2, null)
                     }
                 }
                 RowDivider()
-                MenuRowItem(Icons.Default.Folder, "Device Files & Downloads") {
-                    if (isControllingOther) onOpenController(2) else onGoToFilesTab()
+                MenuRowItem(Icons.Default.Folder, "Browse Child Files & Photos") {
+                    if (isRemoteConnected) onConnectOrOpenTool(2, null) else onGoToFilesTab()
                 }
                 RowDivider()
-                MenuRowItem(Icons.Default.PhotoLibrary, "Photos & Videos Gallery") {
-                    if (isControllingOther) onOpenController(2) else onGoToFilesTab()
-                }
-                RowDivider()
-                MenuRowItem(Icons.Default.Apps, "Installed Apps & APK Backup") {
-                    if (isControllingOther) onOpenController(3) else onGoToFilesTab()
+                MenuRowItem(Icons.Default.Apps, "Child Installed Apps & Clipboard") {
+                    onConnectOrOpenTool(3, null)
                 }
             }
         }
 
-        // Section 2: Content & Privacy Safety
+        // Section 2: Safety & Support
         item {
-            SectionMenuBlock(title = "Content & Privacy Safety", isDarkMode = isDarkMode) {
+            SectionMenuBlock(title = "Monitoring & Support", isDarkMode = isDarkMode) {
                 MenuRowItem(
                     icon = Icons.Default.Notifications,
-                    title = "Notification Sync",
-                    trailingText = if (!NotificationSyncService.isSupported()) "Play Build" else "${uiState.notifications.size}",
-                    onClick = onOpenNotifications
+                    title = "Child Notification Sync",
+                    trailingText = if (isRemoteConnected) "${remote.remoteNotifications.size}" else "Connect",
+                    onClick = { if (isRemoteConnected) onConnectOrOpenTool(4, null) else onOpenNotifications() }
                 )
                 RowDivider()
-                MenuRowItem(Icons.Default.CameraAlt, "Screen & Camera Snapshots") {
-                    if (isControllingOther) onOpenController(0) else showHostCameraDialog = true
-                }
-                RowDivider()
-                MenuSwitchItem(
-                    icon = Icons.Default.Security,
-                    title = "Mask Sensitive OTP Content",
-                    checked = privacyConfig.hideSensitiveBody,
-                    onCheckedChange = { hide ->
-                        privacyPrefs.setHideSensitiveBody(hide)
-                        privacyConfig = privacyPrefs.load()
-                    }
-                )
-                RowDivider()
-                MenuSwitchItem(
-                    icon = Icons.Default.Lock,
-                    title = "Require Remote Approval",
-                    checked = remote.remoteAccessAllowed,
-                    onCheckedChange = { allow -> ServerState.updateRemote { it.copy(remoteAccessAllowed = allow) } }
-                )
-            }
-        }
-
-        // Section 3: Connection & Support
-        item {
-            SectionMenuBlock(title = "Connection & Reliability", isDarkMode = isDarkMode) {
-                MenuSwitchItem(
-                    icon = Icons.Default.Wifi,
-                    title = "Share This Device (Wi-Fi Server)",
-                    checked = uiState.isRunning,
-                    onCheckedChange = { start ->
-                        val intent = Intent(context, LocalServerService::class.java)
-                        if (start) ContextCompat.startForegroundService(context, intent)
-                        else intent.apply { action = LocalServerService.ACTION_STOP }.let { context.startService(it) }
-                    }
-                )
-                RowDivider()
-                MenuRowItem(Icons.Default.QrCode2, "Connection Code & QR", trailingText = if (uiState.isRunning) uiState.pin else "Off", onClick = onOpenQr)
-                RowDivider()
-                MenuRowItem(Icons.Default.BatteryChargingFull, "Keep-Alive & Battery Saver", onClick = onOpenReliability)
-                RowDivider()
-                MenuRowItem(Icons.Default.Edit, "Shared Clipboard Sync", onClick = { showClipboardDialog = true })
+                MenuRowItem(Icons.Default.BatteryChargingFull, "Connection Reliability", onClick = onOpenReliability)
                 RowDivider()
                 MenuRowItem(Icons.Default.Star, "AirLink Pro Features", isPro = true, onClick = onOpenPro)
             }
@@ -1004,59 +1297,16 @@ private fun DeviceHomeTab(
 }
 
 @Composable
-private fun ConnectDevicesTab(
-    discoveryManager: NearbyDiscoveryManager,
+private fun ParentConnectTab(
     registryRepo: DeviceRegistryRepository,
-    onOpenAccount: () -> Unit,
-    onOpenCloudSetup: () -> Unit,
-    onOpenConnectCode: () -> Unit,
-    onOpenQr: () -> Unit,
-    onOpenReliability: () -> Unit,
-    onOpenController: (Int) -> Unit
+    onOpenPairingCode: () -> Unit,
+    onConnectChild: (String) -> Unit
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by ServerState.state.collectAsState()
-    val localPeer by LocalPeerSessionManager.state.collectAsState()
-    val savedDevices by LocalPeerSessionManager.savedDevices.collectAsState()
     val remote = uiState.remote
-    var selectedNearbyForPin by remember { mutableStateOf<NearbyPeer?>(null) }
-    var pinInput by remember { mutableStateOf("") }
-
-    val localCode = remember(uiState.isRunning, uiState.serverUrl, uiState.pin) {
-        if (uiState.isRunning) LocalConnectionCode.encode(uiState.serverUrl, uiState.pin).orEmpty() else ""
-    }
-
-    selectedNearbyForPin?.let { peer ->
-        AlertDialog(
-            onDismissRequest = { selectedNearbyForPin = null },
-            title = { Text("Enter 4-Digit PIN") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Shown on ${peer.serviceName}:")
-                    OutlinedTextField(
-                        value = pinInput,
-                        onValueChange = { pinInput = it.filter { c -> c.isDigit() }.take(6) },
-                        label = { Text("4-Digit PIN") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = pinInput.length >= 4,
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                    onClick = {
-                        LocalPeerSessionManager.connect(peer.baseUrl, pinInput, context)
-                        selectedNearbyForPin = null
-                        pinInput = ""
-                        onOpenController(0)
-                    }
-                ) { Text("Connect") }
-            },
-            dismissButton = { TextButton(onClick = { selectedNearbyForPin = null }) { Text("Cancel") } }
-        )
+    val managedChildren = remember(remote.devices) {
+        remote.devices.filter { it.role == RemoteRole.MANAGED.wireValue }
     }
 
     LazyColumn(
@@ -1082,7 +1332,7 @@ private fun ConnectDevicesTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "Connect Devices",
+                            "Child Devices",
                             color = Color.White,
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold,
@@ -1090,7 +1340,7 @@ private fun ConnectDevicesTab(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            "Same email or Connection Code linking",
+                            "Cloud Email Linking (${remote.userEmail})",
                             color = Color.White.copy(alpha = 0.85f),
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
@@ -1099,7 +1349,7 @@ private fun ConnectDevicesTab(
                     }
                     Spacer(Modifier.width(12.dp))
                     Surface(
-                        onClick = onOpenConnectCode,
+                        onClick = onOpenPairingCode,
                         shape = RoundedCornerShape(999.dp),
                         color = Color.White,
                         shadowElevation = 2.dp
@@ -1110,14 +1360,13 @@ private fun ConnectDevicesTab(
                         ) {
                             Icon(Icons.Default.Add, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Add Device", color = BrandBlue, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            Text("Link Code", color = BrandBlue, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         }
                     }
                 }
             }
         }
 
-        // Email Account Card
         item {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 WhiteGroupCard {
@@ -1127,230 +1376,54 @@ private fun ConnectDevicesTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    if (remote.isSignedIn) remote.userEmail else "Email Account Linking",
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    when {
-                                        remote.isSignedIn -> "Signed in · Same-email devices sync automatically"
-                                        remote.isFirebaseConfigured -> "Sign in with the same email on Parent & Child phones"
-                                        else -> "Wi-Fi Direct works offline; add Firebase config for Internet remote mode"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (remote.isSignedIn) {
-                                Switch(
-                                    checked = remote.isStandbyActive,
-                                    onCheckedChange = { enable ->
-                                        val intent = Intent(context, RemoteSessionService::class.java).apply {
-                                            action = if (enable) RemoteSessionService.ACTION_START_STANDBY else RemoteSessionService.ACTION_STOP
-                                        }
-                                        if (enable) ContextCompat.startForegroundService(context, intent) else context.startService(intent)
-                                    }
-                                )
-                            } else if (remote.isFirebaseConfigured) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    TextButton(onClick = onOpenCloudSetup) { Text("Cloud") }
-                                    Button(
-                                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                                        onClick = onOpenAccount
-                                    ) { Text("Sign In", maxLines = 1, softWrap = false) }
-                                }
-                            } else {
-                                Button(
-                                    colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                                    onClick = onOpenCloudSetup
-                                ) { Text("Setup Cloud", maxLines = 1, softWrap = false) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Share This Device + Connection Code
-        item {
-            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
-                WhiteGroupCard {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Share This Phone", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    if (uiState.isRunning) "Wi-Fi server + WakeLock keep-alive ON" else "Turn ON so Parent Phone / PC can connect",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = uiState.isRunning,
-                                onCheckedChange = { start ->
-                                    val intent = Intent(context, LocalServerService::class.java)
-                                    if (start) ContextCompat.startForegroundService(context, intent)
-                                    else intent.apply { action = LocalServerService.ACTION_STOP }.let { context.startService(it) }
-                                }
-                            )
-                        }
-
-                        if (uiState.isRunning) {
-                            Surface(shape = RoundedCornerShape(14.dp), color = BrandBlue.copy(alpha = 0.08f)) {
-                                Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column {
-                                            Text("Connection Code", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            Text(localCode, fontWeight = FontWeight.Bold, color = BrandBlue, style = MaterialTheme.typography.titleMedium)
-                                        }
-                                        Row {
-                                            IconButton(onClick = { copyTextToClipboard(context, localCode, "Code copied") }) {
-                                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy")
-                                            }
-                                            IconButton(onClick = onOpenQr) {
-                                                Icon(Icons.Default.QrCode2, contentDescription = "QR")
-                                            }
-                                        }
-                                    }
-                                    Text("PC Browser: ${uiState.serverUrl}  ·  PIN ${uiState.pin}", style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
-                        }
-
-                        OutlinedButton(onClick = onOpenReliability, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Default.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.size(6.dp))
-                            Text("Connection Keep-Alive & Battery Optimization")
-                        }
-                    }
-                }
-            }
-        }
-
-        // My Devices & Nearby Phones List
-        item {
-            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
-                WhiteGroupCard {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("My Devices & Nearby", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                            Text("My Child Phones (${managedChildren.size})", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                             IconButton(onClick = {
-                                discoveryManager.startDiscovery()
-                                if (remote.isSignedIn) {
-                                    scope.launch {
-                                        val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-                                        ServerState.updateRemote { it.copy(devices = devs) }
-                                        RemoteSessionService.activeInstance?.refreshOnlinePeers()
-                                    }
+                                scope.launch {
+                                    val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
+                                        .filter { it.role == RemoteRole.MANAGED.wireValue }
+                                    ServerState.updateRemote { it.copy(devices = devs) }
+                                    RemoteSessionService.activeInstance?.refreshOnlinePeers()
                                 }
                             }) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
                         }
 
-                        savedDevices.forEach { saved ->
-                            val isActive = localPeer.isConnected && localPeer.baseUrl == saved.baseUrl
-                            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(saved.deviceName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(
-                                            if (isActive) "Connected · ${saved.baseUrl}" else "Saved Device · ${saved.baseUrl}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (isActive) BrandEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        IconButton(onClick = { LocalPeerSessionManager.removeSavedDevice(context, saved.baseUrl) }) {
-                                            Icon(Icons.Default.Delete, contentDescription = "Remove", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                        Button(
-                                            colors = ButtonDefaults.buttonColors(containerColor = if (isActive) BrandEmerald else BrandBlue),
-                                            onClick = {
-                                                if (!isActive) {
-                                                    LocalPeerSessionManager.connect(saved.baseUrl, saved.pin, context)
-                                                }
-                                                onOpenController(0)
-                                            }
-                                        ) { Text(if (isActive) "Open" else "Connect", maxLines = 1, softWrap = false) }
-                                    }
-                                }
-                            }
-                        }
-
-                        uiState.discoveredPeers.forEach { peer ->
-                            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(peer.serviceName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text("Wi-Fi Nearby · ${peer.host}:${peer.port}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Button(
-                                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                                        onClick = { selectedNearbyForPin = peer }
-                                    ) { Text("Connect", maxLines = 1, softWrap = false) }
-                                }
-                            }
-                        }
-
-                        remote.devices.forEach { dev ->
-                            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(dev.deviceName, fontWeight = FontWeight.SemiBold)
-                                        Text(if (dev.isOnline) "Cloud Online" else "Cloud Saved", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    Button(
-                                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                                        onClick = {
-                                            if (!remote.isStandbyActive) {
-                                                ContextCompat.startForegroundService(
-                                                    context,
-                                                    Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
-                                                )
-                                            } else {
-                                                RemoteSessionService.activeInstance?.initiateRemoteConnection(dev.deviceId)
-                                                onOpenController(0)
-                                            }
-                                        }
-                                    ) { Text(if (remote.isStandbyActive) "Connect" else "Go Online") }
-                                }
-                            }
-                        }
-
-                        if (savedDevices.isEmpty() && uiState.discoveredPeers.isEmpty() && remote.devices.isEmpty()) {
+                        if (managedChildren.isEmpty()) {
                             Text(
-                                "Turn ON 'Share This Phone' on your target device, then tap Refresh or '+ Add Device' above.",
+                                "No Child Phone registered under ${remote.userEmail} yet.\n" +
+                                    "On the target device, open AirLink -> select 'Child Phone' -> Sign In with ${remote.userEmail}, then tap Refresh above.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        } else {
+                            managedChildren.forEach { dev ->
+                                val isCurrent = (remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN) &&
+                                    remote.connectedPeerId == dev.deviceId
+                                Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(dev.deviceName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(
+                                                when {
+                                                    isCurrent -> "Connected Live"
+                                                    dev.isOnline -> "Cloud Online"
+                                                    else -> "Cloud Saved"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (isCurrent || dev.isOnline) BrandEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        Button(
+                                            colors = ButtonDefaults.buttonColors(containerColor = if (isCurrent) BrandEmerald else BrandBlue),
+                                            onClick = { onConnectChild(dev.deviceId) }
+                                        ) { Text(if (isCurrent) "Open" else "Connect", maxLines = 1, softWrap = false) }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1440,7 +1513,7 @@ private fun LocalFilesAndMediaTab() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Files & Media", color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("Saved Downloads", color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     IconButton(onClick = { reload() }) { Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.White) }
                 }
             }
@@ -1507,15 +1580,13 @@ private fun LocalFilesAndMediaTab() {
 }
 
 @Composable
-private fun MyProfileTab(
+private fun ParentProfileTab(
     authRepo: FirebaseAuthRepository,
+    remotePrefs: android.content.SharedPreferences,
     isDarkMode: Boolean,
     onToggleDarkMode: (Boolean) -> Unit,
-    onOpenAccount: () -> Unit,
     onOpenPro: () -> Unit,
     onGoToConnect: () -> Unit,
-    onOpenQr: () -> Unit,
-    onOpenPermissions: () -> Unit,
     onOpenReliability: () -> Unit,
     onOpenAdvanced: () -> Unit,
     onOpenUpdate: () -> Unit
@@ -1531,7 +1602,7 @@ private fun MyProfileTab(
             onDismissRequest = { showAbout = false },
             title = { Text("About AirLink") },
             text = {
-                Text("AirLink ${BuildConfig.VERSION_NAME} (${BuildConfig.DISTRIBUTION_FLAVOR} · API 36)\nWireless device management over Local Wi-Fi & Encrypted Cloud WebRTC.")
+                Text("AirLink ${BuildConfig.VERSION_NAME} (${BuildConfig.DISTRIBUTION_FLAVOR} · API 36)\nCloud Remote Management over Encrypted WebRTC.")
             },
             confirmButton = { TextButton(onClick = { showAbout = false }) { Text("OK") } }
         )
@@ -1542,7 +1613,6 @@ private fun MyProfileTab(
         contentPadding = PaddingValues(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Soft Curved Lavender Profile Header (Exact Match to Screenshot 1)
         item {
             Box(
                 modifier = Modifier
@@ -1557,9 +1627,7 @@ private fun MyProfileTab(
                     .padding(horizontal = 20.dp, vertical = 20.dp)
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { if (!remote.isSignedIn && remote.isFirebaseConfigured) onOpenAccount() },
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
@@ -1574,28 +1642,20 @@ private fun MyProfileTab(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (remote.isSignedIn) remote.userEmail.substringBefore("@") else "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                            text = remote.userEmail.substringBefore("@").ifBlank { "Parent Account" },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold
                         )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = when {
-                                    remote.isSignedIn -> remote.userEmail
-                                    remote.isFirebaseConfigured -> "Tap to sign in with email"
-                                    else -> "Local Wi-Fi Active (${BuildConfig.DISTRIBUTION_FLAVOR})"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                        Text(
+                            text = "${remote.userEmail} · Parent Mode",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
         }
 
-        // Card 1: Account & Devices Group (Screenshot 1 layout)
         item {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 WhiteGroupCard(isDarkMode = isDarkMode) {
@@ -1609,32 +1669,22 @@ private fun MyProfileTab(
                     RowDivider()
                     MenuRowItem(
                         icon = Icons.Default.Devices,
-                        title = "Linked / Nearby Devices",
-                        trailingText = "${uiState.discoveredPeers.size + remote.devices.size}",
+                        title = "Linked Child Devices",
+                        trailingText = "${remote.devices.count { it.role == RemoteRole.MANAGED.wireValue }}",
                         onClick = onGoToConnect
                     )
                     RowDivider()
-                    MenuRowItem(
-                        icon = Icons.Default.QrCode2,
-                        title = "Connection Code & Admin PIN",
-                        trailingText = if (uiState.isRunning) uiState.pin else "Off",
-                        onClick = onOpenQr
-                    )
-                    RowDivider()
-                    MenuRowItem(Icons.Default.Security, "Permissions & Privacy", onClick = onOpenPermissions)
-                    RowDivider()
-                    MenuRowItem(Icons.Default.BatteryChargingFull, "Reliability & Battery Guard", onClick = onOpenReliability)
+                    MenuRowItem(Icons.Default.BatteryChargingFull, "Connection Reliability", onClick = onOpenReliability)
                 }
             }
         }
 
-        // Card 2: Utilities & Support Group (Screenshot 1 layout)
         item {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 WhiteGroupCard(isDarkMode = isDarkMode) {
                     MenuRowItem(Icons.Default.Refresh, "Clear Cache") {
                         CameraStreamHub.clearFrames()
-                        Toast.makeText(context, "Temporary stream cache cleared", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Temporary cache cleared", Toast.LENGTH_SHORT).show()
                     }
                     RowDivider()
                     MenuSwitchItem(
@@ -1644,7 +1694,7 @@ private fun MyProfileTab(
                         onCheckedChange = onToggleDarkMode
                     )
                     RowDivider()
-                    MenuRowItem(Icons.Default.Email, "Advanced Server & Diagnostics", onClick = onOpenAdvanced)
+                    MenuRowItem(Icons.Default.Email, "Cloud Server & Diagnostics", onClick = onOpenAdvanced)
                     RowDivider()
                     MenuRowItem(
                         icon = Icons.Default.Refresh,
@@ -1658,7 +1708,6 @@ private fun MyProfileTab(
             }
         }
 
-        // Sign Out / Sign In Pill Button at Bottom (Matches Screenshot 1)
         item {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 Surface(
@@ -1669,27 +1718,15 @@ private fun MyProfileTab(
                         .fillMaxWidth()
                         .border(1.dp, Color(0xFFE5EAF3), RoundedCornerShape(999.dp))
                         .clickable {
-                            if (remote.isSignedIn) {
-                                context.startService(Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_STOP })
-                                authRepo.signOut()
-                                ServerState.updateRemote { it.copy(isSignedIn = false, uid = "", userEmail = "", devices = emptyList(), activePairingCode = "") }
-                                Toast.makeText(context, "Signed out", Toast.LENGTH_SHORT).show()
-                            } else if (remote.isFirebaseConfigured) {
-                                onOpenAccount()
-                            } else {
-                                onOpenQr()
-                            }
+                            context.startService(Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_STOP })
+                            remotePrefs.edit().remove("device_role").apply()
+                            authRepo.signOut()
+                            ServerState.updateRemote { it.copy(isSignedIn = false, uid = "", userEmail = "", devices = emptyList(), activePairingCode = "") }
+                            Toast.makeText(context, "Signed out", Toast.LENGTH_SHORT).show()
                         }
                 ) {
                     Box(modifier = Modifier.padding(vertical = 15.dp), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = when {
-                                remote.isSignedIn -> "Sign Out"
-                                remote.isFirebaseConfigured -> "Sign In with Email"
-                                else -> "Show Wi-Fi Connection Code"
-                            },
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Text("Sign Out", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1849,243 +1886,54 @@ private fun RowDivider() {
 }
 
 @Composable
-private fun HostCameraDialog(
-    onRequestCameraMicPermissions: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    val uiState by ServerState.state.collectAsState()
-    val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-    val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Share Phone Camera & Mic") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    if (!hasCam) "Allow Camera & Microphone so Parent phone or PC Browser can view live Rear/Front camera."
-                    else if (uiState.isCameraActive) "${if (uiState.isCameraFront) "Front" else "Rear"} Camera is LIVE!"
-                    else "Start local Camera + Mic for your PC Browser or Parent phone.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                if (!hasCam || !hasMic) {
-                    Button(onClick = onRequestCameraMicPermissions, modifier = Modifier.fillMaxWidth()) {
-                        Text("Allow Camera & Mic")
-                    }
-                }
-                if (hasCam) {
-                    if (!uiState.isCameraActive) {
-                        Button(
-                            onClick = {
-                                if (!uiState.isRunning) ContextCompat.startForegroundService(context, Intent(context, LocalServerService::class.java))
-                                ContextCompat.startForegroundService(context, Intent(context, LocalCameraService::class.java).apply {
-                                    action = LocalCameraService.ACTION_START
-                                    putExtra(LocalCameraService.EXTRA_FRONT, false)
-                                    putExtra(LocalCameraService.EXTRA_AUDIO, hasMic)
-                                })
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text("Start Rear Camera" + if (hasMic) " + Mic" else "") }
-
-                        OutlinedButton(
-                            onClick = {
-                                if (!uiState.isRunning) ContextCompat.startForegroundService(context, Intent(context, LocalServerService::class.java))
-                                ContextCompat.startForegroundService(context, Intent(context, LocalCameraService::class.java).apply {
-                                    action = LocalCameraService.ACTION_START
-                                    putExtra(LocalCameraService.EXTRA_FRONT, true)
-                                    putExtra(LocalCameraService.EXTRA_AUDIO, hasMic)
-                                })
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text("Start Front Camera" + if (hasMic) " + Mic" else "") }
-                    } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { context.startService(Intent(context, LocalCameraService::class.java).apply { action = LocalCameraService.ACTION_SWITCH }) },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Default.Cameraswitch, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.size(4.dp))
-                                Text("Flip")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    context.startService(Intent(context, LocalCameraService::class.java).apply {
-                                        action = LocalCameraService.ACTION_TORCH
-                                        putExtra(LocalCameraService.EXTRA_TORCH, !uiState.isTorchOn)
-                                    })
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(if (uiState.isTorchOn) Icons.Default.FlashlightOff else Icons.Default.FlashlightOn, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.size(4.dp))
-                                Text(if (uiState.isTorchOn) "Off" else "Flash")
-                            }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    context.startService(Intent(context, LocalCameraService::class.java).apply {
-                                        action = LocalCameraService.ACTION_AUDIO
-                                        putExtra(LocalCameraService.EXTRA_AUDIO, !uiState.isCameraAudioEnabled)
-                                    })
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(if (uiState.isCameraAudioEnabled) Icons.Default.Mic else Icons.Default.MicOff, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.size(4.dp))
-                                Text(if (uiState.isCameraAudioEnabled) "Mic On" else "Mic Off")
-                            }
-                            Button(
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                onClick = { context.startService(Intent(context, LocalCameraService::class.java).apply { action = LocalCameraService.ACTION_STOP }) },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Stop") }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
-    )
-}
-
-@Composable
-private fun ConnectByCodeDialog(
+private fun CloudCodeLinkDialog(
     registryRepo: DeviceRegistryRepository,
-    onDismiss: () -> Unit,
-    onOpenAccount: () -> Unit,
-    onConnected: () -> Unit
+    onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by ServerState.state.collectAsState()
     val remote = uiState.remote
-    var input by remember { mutableStateOf("") }
-    var pinInput by remember { mutableStateOf("") }
+    var codeInput by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Connect Child Device") },
+        title = { Text("Link Child by Cloud Code") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (remote.isSignedIn) {
-                    if (remote.devices.isNotEmpty()) {
-                        Text("Your Cloud Devices (${remote.userEmail}):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                        remote.devices.forEach { dev ->
-                            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(dev.deviceName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(
-                                            if (dev.isOnline) "Cloud Online" else "Cloud Saved",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (dev.isOnline) BrandEmerald else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Button(
-                                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                                        onClick = {
-                                            if (!remote.isStandbyActive) {
-                                                ContextCompat.startForegroundService(
-                                                    context,
-                                                    Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
-                                                )
-                                            }
-                                            RemoteSessionService.activeInstance?.initiateRemoteConnection(dev.deviceId)
-                                            onConnected()
-                                        }
-                                    ) { Text("Connect") }
-                                }
-                            }
-                        }
-                    } else {
-                        Text(
-                            "Signed in as ${remote.userEmail}. Sign in on your child phone with the same email, or tap Refresh.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-                                    ServerState.updateRemote { it.copy(devices = devs) }
-                                    RemoteSessionService.activeInstance?.refreshOnlinePeers()
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text("Refresh Cloud Devices") }
-                    }
-                    HorizontalDivider()
-                } else if (remote.isFirebaseConfigured) {
-                    Button(
-                        onClick = onOpenAccount,
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Sign In with Email (Remote)") }
-                    HorizontalDivider()
-                }
                 Text(
-                    "Or enter an 8-char Cloud Code / Wi-Fi Connection Code (AL-...):",
+                    "Phones signed in with the same email link automatically. If linking another email's Child phone, enter its 8-character Cloud Pairing Code below:",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    label = { Text("Connection Code or IP:Port") },
+                    value = codeInput,
+                    onValueChange = { codeInput = it.uppercase().take(12) },
+                    label = { Text("8-Character Cloud Code") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (input.contains(".") || input.contains(":")) {
-                    OutlinedTextField(
-                        value = pinInput,
-                        onValueChange = { pinInput = it.filter { ch -> ch.isDigit() }.take(6) },
-                        label = { Text("4-Digit PIN") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
             }
         },
         confirmButton = {
             Button(
-                enabled = input.isNotBlank(),
+                enabled = codeInput.trim().length >= 6,
                 colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
                 onClick = {
-                    val raw = input.trim()
-                    val decoded = LocalConnectionCode.decode(raw)
-                    if (decoded != null) {
-                        LocalPeerSessionManager.connect(decoded.baseUrl, decoded.pin, context)
-                        onConnected()
-                    } else if (raw.contains(".") || raw.startsWith("http")) {
-                        if (pinInput.length >= 4) {
-                            LocalPeerSessionManager.connect(raw, pinInput, context)
-                            onConnected()
-                        } else {
-                            Toast.makeText(context, "Enter the 4-digit PIN", Toast.LENGTH_SHORT).show()
-                        }
-                    } else if (!uiState.remote.isSignedIn) {
-                        Toast.makeText(context, "Sign in with Email first for 8-char Cloud Codes", Toast.LENGTH_LONG).show()
-                    } else {
-                        scope.launch {
-                            val res = registryRepo.claimPairingCode(uiState.remote.apiBaseUrl, raw)
-                            res.onSuccess { name ->
-                                val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-                                ServerState.updateRemote { it.copy(devices = devs, statusMessage = "Linked $name") }
-                                RemoteSessionService.activeInstance?.refreshOnlinePeers()
-                                Toast.makeText(context, "Linked $name!", Toast.LENGTH_SHORT).show()
-                                onDismiss()
-                            }.onFailure { err ->
-                                Toast.makeText(context, err.message ?: "Code failed", Toast.LENGTH_LONG).show()
-                            }
+                    scope.launch {
+                        val res = registryRepo.claimPairingCode(remote.apiBaseUrl, codeInput.trim())
+                        res.onSuccess { name ->
+                            val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
+                                .filter { it.role == RemoteRole.MANAGED.wireValue }
+                            ServerState.updateRemote { it.copy(devices = devs, statusMessage = "Linked $name") }
+                            RemoteSessionService.activeInstance?.refreshOnlinePeers()
+                            Toast.makeText(context, "Linked $name!", Toast.LENGTH_SHORT).show()
+                            onDismiss()
+                        }.onFailure { err ->
+                            Toast.makeText(context, err.message ?: "Code failed", Toast.LENGTH_LONG).show()
                         }
                     }
                 }
-            ) { Text("Connect") }
+            ) { Text("Link Child") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
@@ -2153,47 +2001,23 @@ private fun CloudSetupDialog(
                 .ifBlank { "https://airlink-signaling.onrender.com" }
         )
     }
-    var projectId by remember { mutableStateOf(firebasePrefs.getString("project_id", "") ?: "") }
-    var appId by remember { mutableStateOf(firebasePrefs.getString("app_id", "") ?: "") }
-    var apiKey by remember { mutableStateOf(firebasePrefs.getString("api_key", "") ?: "") }
+    var projectId by remember { mutableStateOf(firebasePrefs.getString("project_id", "") ?: BuildConfig.FIREBASE_PROJECT_ID) }
+    var appId by remember { mutableStateOf(firebasePrefs.getString("app_id", "") ?: BuildConfig.FIREBASE_APP_ID) }
+    var apiKey by remember { mutableStateOf(firebasePrefs.getString("api_key", "") ?: BuildConfig.FIREBASE_WEB_API_KEY) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Free Cloud Setup") },
+        title = { Text("Cloud Backend Config") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Paste your free Render URL and Firebase Spark config once on both phones so Email Sign-In & Cloud Codes work over 4G/5G.",
+                    "Override the pre-configured Render URL or Firebase Spark config if hosting your own server.",
                     style = MaterialTheme.typography.bodySmall
                 )
-                OutlinedTextField(
-                    value = serverUrl,
-                    onValueChange = { serverUrl = it },
-                    label = { Text("Render Backend URL (https://...)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = projectId,
-                    onValueChange = { projectId = it },
-                    label = { Text("Firebase Project ID") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = appId,
-                    onValueChange = { appId = it },
-                    label = { Text("Firebase Android App ID (1:...:android:...)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it },
-                    label = { Text("Firebase API Key (AIza...)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                OutlinedTextField(value = serverUrl, onValueChange = { serverUrl = it }, label = { Text("Render Backend URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = projectId, onValueChange = { projectId = it }, label = { Text("Firebase Project ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = appId, onValueChange = { appId = it }, label = { Text("Firebase Android App ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("Firebase API Key") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
@@ -2226,11 +2050,7 @@ private fun CloudSetupDialog(
                             isFirebaseConfigured = fbConfigured
                         )
                     }
-                    Toast.makeText(
-                        context,
-                        if (fbConfigured) "Cloud & Firebase saved! You can Sign In now." else "Render URL saved!",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    Toast.makeText(context, "Cloud config updated!", Toast.LENGTH_SHORT).show()
                     onDismiss()
                 }
             ) { Text("Save") }
@@ -2240,109 +2060,20 @@ private fun CloudSetupDialog(
 }
 
 @Composable
-private fun AccountAuthDialog(
-    authRepo: FirebaseAuthRepository,
-    registryRepo: DeviceRegistryRepository,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val uiState by ServerState.state.collectAsState()
-    var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var showPassword by remember { mutableStateOf(false) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("AirLink Account") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Sign in with the same email on both phones to link them under My Devices.", style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("Password") },
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        TextButton(onClick = { showPassword = !showPassword }) {
-                            Text(if (showPassword) "Hide" else "Show")
-                        }
-                    },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (uiState.remote.errorMessage.isNotBlank()) {
-                    Text(uiState.remote.errorMessage, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = email.isNotBlank() && password.length >= 6,
-                colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                onClick = {
-                    scope.launch {
-                        authRepo.signIn(email, password).onSuccess { uid ->
-                            val parentRole = com.airlink.transfer.remote.model.RemoteRole.CONTROLLER
-                            ServerState.updateRemote { it.copy(isSignedIn = true, uid = uid, userEmail = authRepo.currentEmail().orEmpty(), role = parentRole, errorMessage = "") }
-                            registryRepo.registerCurrentDevice(parentRole)
-                            val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
-                            ServerState.updateRemote { it.copy(devices = devs) }
-                            runCatching {
-                                ContextCompat.startForegroundService(
-                                    context,
-                                    Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
-                                )
-                            }
-                            onDismiss()
-                        }.onFailure { err ->
-                            ServerState.updateRemote { it.copy(errorMessage = err.message ?: "Sign in failed") }
-                        }
-                    }
-                }
-            ) { Text("Sign In") }
-        },
-        dismissButton = {
-            Row {
-                TextButton(
-                    enabled = email.isNotBlank() && password.length >= 6,
-                    onClick = {
-                        scope.launch {
-                            authRepo.signUp(email, password).onSuccess { uid ->
-                                val childRole = com.airlink.transfer.remote.model.RemoteRole.MANAGED
-                                ServerState.updateRemote { it.copy(isSignedIn = true, uid = uid, userEmail = authRepo.currentEmail().orEmpty(), role = childRole, errorMessage = "") }
-                                registryRepo.registerCurrentDevice(childRole)
-                                runCatching {
-                                    ContextCompat.startForegroundService(
-                                        context,
-                                        Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
-                                    )
-                                }
-                                onDismiss()
-                            }.onFailure { err ->
-                                ServerState.updateRemote { it.copy(errorMessage = err.message ?: "Sign up failed") }
-                            }
-                        }
-                    }
-                ) { Text("Register") }
-                TextButton(onClick = onDismiss) { Text("Cancel") }
-            }
-        }
-    )
-}
-
-@Composable
 private fun PermissionsDialog(
+    refreshTick: Int,
     onRequestCameraMic: () -> Unit,
     onRequestMedia: () -> Unit,
+    onArmScreenMirror: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-    val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    val hasOverlay = Settings.canDrawOverlays(context)
-    val notifEnabled = NotificationSyncService.isEnabled(context)
+    val uiState by ServerState.state.collectAsState()
+    val hasCam = remember(refreshTick) { ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED }
+    val hasMic = remember(refreshTick) { ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED }
+    val hasOverlay = remember(refreshTick) { Settings.canDrawOverlays(context) }
+    val notifEnabled = remember(refreshTick) { NotificationSyncService.isEnabled(context) }
+    val screenArmed = uiState.remote.isScreenMirrorArmed || RemoteScreenShareService.activeProjection != null
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2356,6 +2087,7 @@ private fun PermissionsDialog(
                         Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
                     )
                 }
+                PermissionCheckLine("Screen Mirroring Guard", screenArmed, "Enable Once", onArmScreenMirror)
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Photos & Media")
                     TextButton(onClick = onRequestMedia) { Text("Allow") }
@@ -2364,8 +2096,6 @@ private fun PermissionsDialog(
                     PermissionCheckLine("Notification Sync", notifEnabled) {
                         context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                     }
-                } else {
-                    Text("Notification Sync: Play Store variant only", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         },
@@ -2374,51 +2104,27 @@ private fun PermissionsDialog(
 }
 
 @Composable
-private fun PermissionCheckLine(label: String, granted: Boolean, onAllow: () -> Unit) {
+private fun PermissionCheckLine(
+    label: String,
+    granted: Boolean,
+    buttonText: String = "Allow",
+    onAllow: () -> Unit
+) {
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Text(label, modifier = Modifier.weight(1f))
+        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         if (granted) {
-            Text("Granted", color = BrandEmerald, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
+            Text("Granted ✓", color = BrandEmerald, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
         } else {
-            TextButton(onClick = onAllow) { Text("Allow") }
+            TextButton(onClick = onAllow) { Text(buttonText) }
         }
     }
 }
 
 @Composable
-private fun LocalCodeAndQrDialog(onDismiss: () -> Unit) {
-    val context = LocalContext.current
-    val uiState by ServerState.state.collectAsState()
-    val code = LocalConnectionCode.encode(uiState.serverUrl, uiState.pin).orEmpty()
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Device Connection Code") },
-        text = {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                if (!uiState.isRunning) {
-                    Text("Turn ON 'Share This Device' first to generate your live Wi-Fi code & QR.")
-                    Button(
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandBlue),
-                        onClick = { ContextCompat.startForegroundService(context, Intent(context, LocalServerService::class.java)) }
-                    ) { Text("Start Sharing Now") }
-                } else {
-                    val bmp = remember(uiState.serverUrl, uiState.pin) { generateQrBitmap("${uiState.serverUrl}/?pin=${uiState.pin}", 480) }
-                    bmp?.let { Image(bitmap = it, contentDescription = "QR", modifier = Modifier.size(190.dp)) }
-                    Text(code, fontWeight = FontWeight.Bold, color = BrandBlue, style = MaterialTheme.typography.titleLarge)
-                    Text("${uiState.serverUrl}  ·  PIN ${uiState.pin}", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
-    )
-}
-
-@Composable
-private fun ReliabilityDialog(onDismiss: () -> Unit) {
+private fun ReliabilityDialog(refreshTick: Int, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val pm = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
-    val ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
+    val ignoringBattery = remember(refreshTick) { pm.isIgnoringBatteryOptimizations(context.packageName) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2426,12 +2132,11 @@ private fun ReliabilityDialog(onDismiss: () -> Unit) {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "• Wi-Fi Low-Latency Lock & CPU Keep-Alive are built into AirLink's background service.\n" +
-                        "• For Realme / Xiaomi / Oppo / Vivo phones, set Battery Usage to 'Unrestricted' / 'Allow background activity' so the OS never pauses background transfers.",
+                    "• Set Battery Usage to 'Unrestricted' on Xiaomi / OPPO / Realme / Vivo phones so Cloud standby never disconnects when AirLink is closed.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    if (ignoringBattery) "Battery Optimization: Unrestricted ✓" else "Battery Optimization: System Managed (tap below to allow background)",
+                    if (ignoringBattery) "Battery Optimization: Unrestricted ✓" else "Battery Optimization: System Managed (tap below)",
                     fontWeight = FontWeight.SemiBold,
                     color = if (ignoringBattery) BrandEmerald else BrandAmber,
                     style = MaterialTheme.typography.bodySmall
@@ -2461,7 +2166,7 @@ private fun SubscriptionDialog(billingManager: BillingManager, onDismiss: () -> 
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    if (uiState.isPro) "AirLink Pro is active on this device." else "Unlock batch ZIP export & multi-device remote tools.",
+                    if (uiState.isPro) "AirLink Pro is active on this device." else "Unlock multi-device management & priority cloud tools.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2499,7 +2204,7 @@ private fun AdvancedServerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Advanced Server & Diagnostics") },
+        title = { Text("Cloud Server & Diagnostics") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = wss, onValueChange = { wss = it }, label = { Text("WSS Signaling URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -2530,7 +2235,7 @@ private fun AdvancedServerDialog(
             Button(onClick = {
                 remotePrefs.edit().putString("wss_url", wss.trim()).putString("api_url", api.trim()).apply()
                 ServerState.updateRemote { it.copy(signalingUrl = wss.trim(), apiBaseUrl = api.trim()) }
-                Toast.makeText(context, "Saved server config", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Saved cloud server config", Toast.LENGTH_SHORT).show()
                 onDismiss()
             }) { Text("Save") }
         },
@@ -2541,8 +2246,7 @@ private fun AdvancedServerDialog(
 @Composable
 private fun NotificationsViewerDialog(isConnectedRemote: Boolean, onDismiss: () -> Unit) {
     val uiState by ServerState.state.collectAsState()
-    val localPeer by LocalPeerSessionManager.state.collectAsState()
-    val list = if (localPeer.isConnected) localPeer.notifications else if (isConnectedRemote) uiState.remote.remoteNotifications else uiState.notifications
+    val list = if (isConnectedRemote) uiState.remote.remoteNotifications else uiState.notifications
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2550,7 +2254,7 @@ private fun NotificationsViewerDialog(isConnectedRemote: Boolean, onDismiss: () 
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!NotificationSyncService.isSupported() && !isConnectedRemote) {
-                    Text("Notification Sync is disabled in Sideload builds (Play Protect restriction). Install the Play build for notification mirroring.", style = MaterialTheme.typography.bodySmall)
+                    Text("Notification Sync is disabled in Sideload builds (Play Protect restriction). Install the Play build on your Child phone for notification mirroring.", style = MaterialTheme.typography.bodySmall)
                 } else if (list.isEmpty()) {
                     Text("No alerts synced yet.", style = MaterialTheme.typography.bodySmall)
                 } else {
@@ -2562,26 +2266,6 @@ private fun NotificationsViewerDialog(isConnectedRemote: Boolean, onDismiss: () 
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
     )
-}
-
-private fun countMissingPermissions(context: Context): Int {
-    var count = 0
-    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) count++
-    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) count++
-    if (!Settings.canDrawOverlays(context)) count++
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) count++
-    } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-        count++
-    }
-    if (NotificationSyncService.isSupported() && !NotificationSyncService.isEnabled(context)) count++
-    return count
-}
-
-private fun copyTextToClipboard(context: Context, text: String, toast: String) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("AirLink", text))
-    Toast.makeText(context, toast, Toast.LENGTH_SHORT).show()
 }
 
 private fun openStoredFile(context: Context, item: StoredFileItem) {

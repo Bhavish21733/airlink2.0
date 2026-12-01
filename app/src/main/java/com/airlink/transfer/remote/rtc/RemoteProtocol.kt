@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.airlink.transfer.data.MediaStorageHelper
+import com.airlink.transfer.remote.model.RemoteAppInfo
 import com.airlink.transfer.remote.model.RemoteFileSummary
 import kotlinx.coroutines.delay
 import org.json.JSONArray
@@ -337,6 +338,40 @@ object RemoteProtocol {
                     size = item.optLong("size"),
                     mimeType = item.optString("mimeType", "application/octet-stream"),
                     dateModifiedSec = item.optLong("dateModifiedSec", 0L)
+                )
+            )
+        }
+        return list
+    }
+
+    fun buildAppsListJson(context: Context): String {
+        val apps = MediaStorageHelper.listInstalledApps(context)
+        val arr = JSONArray()
+        for (a in apps) {
+            arr.put(JSONObject().apply {
+                put("appName", a.appName)
+                put("packageName", a.packageName)
+                put("versionName", a.versionName)
+                put("apkSizeBytes", a.apkSizeBytes)
+            })
+        }
+        return JSONObject().apply {
+            put("op", "apps_list")
+            put("apps", arr)
+        }.toString()
+    }
+
+    fun parseAppsList(json: JSONObject): List<RemoteAppInfo> {
+        val arr = json.optJSONArray("apps") ?: return emptyList()
+        val list = mutableListOf<RemoteAppInfo>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            list.add(
+                RemoteAppInfo(
+                    appName = item.optString("appName"),
+                    packageName = item.optString("packageName"),
+                    versionName = item.optString("versionName"),
+                    sizeBytes = item.optLong("apkSizeBytes", 0L)
                 )
             )
         }

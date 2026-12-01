@@ -76,6 +76,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val armChildScreenLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val serviceIntent = Intent(this, RemoteScreenShareService::class.java).apply {
+                putExtra(RemoteScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(RemoteScreenShareService.EXTRA_RESULT_DATA, result.data)
+                putExtra(RemoteScreenShareService.EXTRA_ARM_ONLY, true)
+            }
+            ContextCompat.startForegroundService(this, serviceIntent)
+        }
+    }
+
     private val pickFilesLauncher = registerForActivityResult(
         ActivityResultContracts.GetMultipleContents()
     ) { uris ->
@@ -131,6 +144,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestScreenMirror = { launchScreenMirrorPrompt() },
                     onRequestRemoteScreenShare = { launchRemoteScreenPrompt() },
+                    onArmChildScreenMirror = { launchArmChildScreenPrompt() },
                     onRequestMediaPermissions = { requestNeededPermissions() },
                     onRequestCameraMicPermissions = {
                         permissionLauncher.launch(
@@ -194,6 +208,11 @@ class MainActivity : ComponentActivity() {
     private fun launchRemoteScreenPrompt() {
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         remoteScreenShareLauncher.launch(manager.createScreenCaptureIntent())
+    }
+
+    private fun launchArmChildScreenPrompt() {
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        armChildScreenLauncher.launch(manager.createScreenCaptureIntent())
     }
 
     private fun requestNeededPermissions() {

@@ -113,6 +113,17 @@ fun DeviceControllerWorkspace(
                 }
                 4 -> LocalPeerSessionManager.loadNotifications()
             }
+        } else if (isRemoteConnected) {
+            when (initialTool) {
+                2 -> RemoteSessionService.activeInstance?.sendControlCommand(
+                    "list_files",
+                    mapOf("category" to remote.activeFileCategory)
+                )
+                3 -> {
+                    RemoteSessionService.activeInstance?.sendControlCommand("list_apps")
+                    RemoteSessionService.activeInstance?.sendControlCommand("get_clipboard")
+                }
+            }
         }
     }
 
@@ -221,11 +232,17 @@ fun DeviceControllerWorkspace(
                                 }
                                 4 -> LocalPeerSessionManager.loadNotifications()
                             }
-                        } else if (isRemoteConnected && idx == 2) {
-                            RemoteSessionService.activeInstance?.sendControlCommand(
-                                "list_files",
-                                mapOf("category" to remote.activeFileCategory)
-                            )
+                        } else if (isRemoteConnected) {
+                            when (idx) {
+                                2 -> RemoteSessionService.activeInstance?.sendControlCommand(
+                                    "list_files",
+                                    mapOf("category" to remote.activeFileCategory)
+                                )
+                                3 -> {
+                                    RemoteSessionService.activeInstance?.sendControlCommand("list_apps")
+                                    RemoteSessionService.activeInstance?.sendControlCommand("get_clipboard")
+                                }
+                            }
                         }
                     }
                 )
@@ -365,22 +382,30 @@ private fun ControllerCameraPanel(isLocalMode: Boolean) {
                         Text("Front Camera")
                     }
                 }
-                if (isLocalMode) {
-                    val micActiveNow = localState.isMicOnlyActive || localState.isAudioListening
-                    OutlinedButton(
-                        onClick = {
+                val micActiveNow = if (isLocalMode) {
+                    localState.isMicOnlyActive || localState.isAudioListening
+                } else {
+                    remote.isRemoteAudioOnlyActive
+                }
+                OutlinedButton(
+                    onClick = {
+                        if (isLocalMode) {
                             if (micActiveNow) LocalPeerSessionManager.stopOneWayAudio()
                             else LocalPeerSessionManager.startOneWayAudio()
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            if (micActiveNow) Icons.Default.Mic else Icons.Default.MicOff,
-                            contentDescription = null
-                        )
-                        Spacer(Modifier.size(6.dp))
-                        Text(if (micActiveNow) "Stop One-Way Audio" else "One-Way Audio Only (Mic Listen)")
-                    }
+                        } else {
+                            RemoteSessionService.activeInstance?.sendControlCommand(
+                                if (micActiveNow) "stop_audio_view" else "request_audio_view"
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        if (micActiveNow) Icons.Default.Mic else Icons.Default.MicOff,
+                        contentDescription = null
+                    )
+                    Spacer(Modifier.size(6.dp))
+                    Text(if (micActiveNow) "Stop One-Way Audio" else "One-Way Audio Only (Mic Listen)")
                 }
             }
 
@@ -469,19 +494,26 @@ private fun ControllerCameraPanel(isLocalMode: Boolean) {
                         }
                     }
 
-                    if (isLocalMode) {
-                        OutlinedButton(
-                            onClick = { LocalPeerSessionManager.toggleRemoteAudio() },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                if (isAudioOn) Icons.Default.Mic else Icons.Default.MicOff,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.size(4.dp))
-                            Text(if (isAudioOn) "Mic On" else "Mic Off")
-                        }
+                    OutlinedButton(
+                        onClick = {
+                            if (isLocalMode) {
+                                LocalPeerSessionManager.toggleRemoteAudio()
+                            } else {
+                                RemoteSessionService.activeInstance?.sendControlCommand(
+                                    "toggle_camera_audio",
+                                    mapOf("enabled" to !isAudioOn)
+                                )
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            if (isAudioOn) Icons.Default.Mic else Icons.Default.MicOff,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.size(4.dp))
+                        Text(if (isAudioOn) "Mic On" else "Mic Off")
                     }
                 }
 
@@ -832,7 +864,10 @@ private fun ControllerFilesPanel(
 private fun ControllerAppsAndClipboardPanel(isLocalMode: Boolean) {
     val context = LocalContext.current
     val localState by LocalPeerSessionManager.state.collectAsState()
-    var clipInput by remember(localState.clipboardText) { mutableStateOf(localState.clipboardText) }
+    val uiState by ServerState.state.collectAsState()
+    val remote = uiState.remote
+    val initialClip = if (isLocalMode) localState.clipboardText else remote.remoteClipboardText
+    var clipInput by remember(initialClip) { mutableStateOf(initialClip) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (isLocalMode) {
@@ -895,20 +930,60 @@ private fun ControllerAppsAndClipboardPanel(isLocalMode: Boolean) {
         } else {
             Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Clipboard & Quick Actions", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("Shared Clipboard", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     OutlinedTextField(
                         value = clipInput,
                         onValueChange = { clipInput = it },
-                        label = { Text("Send guidance text to child phone") },
+                        label = { Text("Child phone clipboard text") },
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Button(onClick = {
-                        RemoteSessionService.activeInstance?.sendControlCommand(
-                            "assist_pointer",
-                            mapOf("x" to 0.5, "y" to 0.5, "label" to "Clipboard message from controller", "actionType" to "clipboard", "actionValue" to clipInput)
-                        )
-                        Toast.makeText(context, "Sent text prompt to child phone", Toast.LENGTH_SHORT).show()
-                    }) { Text("Send Clipboard Prompt") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            RemoteSessionService.activeInstance?.sendControlCommand(
+                                "set_clipboard",
+                                mapOf("text" to clipInput)
+                            )
+                            Toast.makeText(context, "Sent clipboard to child phone", Toast.LENGTH_SHORT).show()
+                        }) { Text("Send to Child") }
+                        OutlinedButton(onClick = {
+                            RemoteSessionService.activeInstance?.sendControlCommand("get_clipboard")
+                        }) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.size(4.dp))
+                            Text("Pull from Child")
+                        }
+                    }
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Installed Apps (${remote.remoteApps.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        IconButton(onClick = { RemoteSessionService.activeInstance?.sendControlCommand("list_apps") }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh apps")
+                        }
+                    }
+                    if (remote.remoteApps.isEmpty()) {
+                        Text("Tap refresh to load apps installed on your child phone.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        remote.remoteApps.take(50).forEach { app ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${app.appName} (v${app.versionName})", fontWeight = FontWeight.Medium)
+                                    Text("${app.packageName} · ${formatHumanBytes(app.sizeBytes)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
