@@ -74,6 +74,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var notifJob: Job? = null
     private var connectionTimeoutJob: Job? = null
+    private var iceRestartJob: Job? = null
 
     private var currentIceConfig: IceConfigBundle? = null
     private var currentRole: RemoteRole = RemoteRole.MANAGED
@@ -624,6 +625,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             PeerConnection.IceConnectionState.CONNECTED,
             PeerConnection.IceConnectionState.COMPLETED -> {
                 connectionTimeoutJob?.cancel()
+                iceRestartJob?.cancel()
                 val isRelay = selectedPath?.contains("relay", ignoreCase = true) == true
                 ServerState.updateRemote {
                     it.copy(
@@ -638,15 +640,22 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 ServerState.updateRemote {
                     it.copy(phase = RemotePhase.RECONNECTING, statusMessage = "ICE interrupted, attempting recovery...")
                 }
-                if (isInitiatorRole && targetPeerId.isNotBlank()) {
-                    rtcManager?.createOffer(iceRestart = true)
+                iceRestartJob?.cancel()
+                iceRestartJob = scope.launch {
+                    delay(4_000L)
+                    if (isInitiatorRole && targetPeerId.isNotBlank() &&
+                        ServerState.state.value.remote.phase == RemotePhase.RECONNECTING
+                    ) {
+                        rtcManager?.createOffer(iceRestart = true)
+                    }
                 }
             }
             PeerConnection.IceConnectionState.FAILED -> {
+                iceRestartJob?.cancel()
                 ServerState.updateRemote {
                     it.copy(
                         phase = RemotePhase.ERROR,
-                        errorMessage = "WebRTC ICE failed. Try Force TURN Relay if carrier NAT blocks P2P."
+                        errorMessage = "WebRTC ICE failed. Direct P2P blocked by mobile carrier NAT — add a free TURN relay (Metered/Oracle) in Render or test on Wi-Fi."
                     )
                 }
             }
@@ -999,6 +1008,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         networkCallback?.let { cb -> runCatching { connectivityManager?.unregisterNetworkCallback(cb) } }
         networkCallback = null
         connectionTimeoutJob?.cancel()
+        iceRestartJob?.cancel()
         notifJob?.cancel()
         stopService(Intent(applicationContext, RemoteScreenShareService::class.java))
         stopService(Intent(applicationContext, RemoteCameraService::class.java))

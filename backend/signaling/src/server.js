@@ -105,6 +105,9 @@ export function createSignalingServer({
           stunUrls: config.stunUrls,
           turnUrls: config.turnUrls,
           turnSharedSecret: config.turnSharedSecret,
+          staticTurnUrls: config.staticTurnUrls,
+          staticTurnUsername: config.staticTurnUsername,
+          staticTurnCredential: config.staticTurnCredential,
           ttlSeconds: config.turnTtlSeconds,
           nowMs: nowFn()
         });
@@ -345,6 +348,9 @@ export function createSignalingServer({
             stunUrls: config.stunUrls,
             turnUrls: config.turnUrls,
             turnSharedSecret: config.turnSharedSecret,
+            staticTurnUrls: config.staticTurnUrls,
+            staticTurnUsername: config.staticTurnUsername,
+            staticTurnCredential: config.staticTurnCredential,
             ttlSeconds: config.turnTtlSeconds,
             nowMs: nowFn()
           });

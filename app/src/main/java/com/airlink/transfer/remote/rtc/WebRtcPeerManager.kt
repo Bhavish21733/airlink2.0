@@ -82,6 +82,11 @@ class WebRtcPeerManager(
     private var audioTrack: AudioTrack? = null
     private var audioSender: RtpSender? = null
 
+    private val pendingIceLock = Any()
+    private val pendingIceCandidates = mutableListOf<IceCandidate>()
+    @Volatile private var hasRemoteDescription = false
+    @Volatile private var suppressRenegotiation = false
+
     init {
         initFactory()
     }
@@ -146,6 +151,7 @@ class WebRtcPeerManager(
             }
 
             override fun onRenegotiationNeeded() {
+                if (suppressRenegotiation) return
                 val activePc = peerConnection ?: return
                 if (activePc.remoteDescription != null &&
                     activePc.signalingState() == PeerConnection.SignalingState.STABLE
@@ -204,6 +210,7 @@ class WebRtcPeerManager(
         pc.setRemoteDescription(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription?) {}
             override fun onSetSuccess() {
+                drainPendingIceCandidates()
                 pc.createAnswer(object : SdpObserver {
                     override fun onCreateSuccess(answer: SessionDescription?) {
                         if (answer == null) return
@@ -227,11 +234,37 @@ class WebRtcPeerManager(
     fun handleRemoteAnswer(sdpString: String) {
         val pc = peerConnection ?: return
         val answer = SessionDescription(SessionDescription.Type.ANSWER, sdpString)
-        pc.setRemoteDescription(simpleSdpObserver("setRemoteAnswer"), answer)
+        pc.setRemoteDescription(object : SdpObserver {
+            override fun onCreateSuccess(sdp: SessionDescription?) {}
+            override fun onSetSuccess() {
+                drainPendingIceCandidates()
+            }
+            override fun onCreateFailure(error: String?) {}
+            override fun onSetFailure(error: String?) {
+                listener.onError("setRemoteAnswer set failed: $error")
+            }
+        }, answer)
     }
 
     fun addIceCandidate(sdpMid: String, sdpMLineIndex: Int, sdp: String) {
-        peerConnection?.addIceCandidate(IceCandidate(sdpMid, sdpMLineIndex, sdp))
+        val cand = IceCandidate(sdpMid, sdpMLineIndex, sdp)
+        synchronized(pendingIceLock) {
+            if (!hasRemoteDescription || peerConnection == null) {
+                pendingIceCandidates.add(cand)
+                return
+            }
+        }
+        peerConnection?.addIceCandidate(cand)
+    }
+
+    private fun drainPendingIceCandidates() {
+        val drained: List<IceCandidate>
+        synchronized(pendingIceLock) {
+            hasRemoteDescription = true
+            drained = pendingIceCandidates.toList()
+            pendingIceCandidates.clear()
+        }
+        drained.forEach { peerConnection?.addIceCandidate(it) }
     }
 
     fun sendControlText(text: String): Boolean {
@@ -257,63 +290,73 @@ class WebRtcPeerManager(
     fun startScreenShareFromProjection(projection: MediaProjection) {
         val pc = peerConnection ?: return
         val f = factory ?: return
-        stopCameraTrack()
-        stopScreenShareTrack()
+        suppressRenegotiation = true
+        try {
+            stopCameraTrack()
+            stopScreenShareTrack()
 
-        val capturer = ReusableProjectionCapturer(context, projection)
-        screenCapturer = capturer
+            val capturer = ReusableProjectionCapturer(context, projection)
+            screenCapturer = capturer
 
-        val helper = SurfaceTextureHelper.create("AirLinkRemoteScreen", eglBase.eglBaseContext)
-        screenTextureHelper = helper
+            val helper = SurfaceTextureHelper.create("AirLinkRemoteScreen", eglBase.eglBaseContext)
+            screenTextureHelper = helper
 
-        val source = f.createVideoSource(true)
-        screenVideoSource = source
-        capturer.initialize(helper, context, source.capturerObserver)
+            val source = f.createVideoSource(true)
+            screenVideoSource = source
+            capturer.initialize(helper, context, source.capturerObserver)
 
-        val (w, h) = computeScreenDimensions()
-        capturer.startCapture(w, h, 15)
+            val (w, h) = computeScreenDimensions()
+            capturer.startCapture(w, h, 15)
 
-        val track = f.createVideoTrack("airlink_remote_screen", source)
-        screenVideoTrack = track
-        screenVideoSender = pc.addTrack(track, listOf("airlink_screen_stream"))
-        applyMaxBitrate(screenVideoSender, 1_500_000)
+            val track = f.createVideoTrack("airlink_remote_screen", source)
+            screenVideoTrack = track
+            screenVideoSender = pc.addTrack(track, listOf("airlink_screen_stream"))
+            applyMaxBitrate(screenVideoSender, 1_500_000)
 
-        createOffer(iceRestart = false)
+            createOffer(iceRestart = false)
+        } finally {
+            suppressRenegotiation = false
+        }
     }
 
     fun startScreenShareTrack(mediaProjectionData: Intent) {
         val pc = peerConnection ?: return
         val f = factory ?: return
-        stopCameraTrack()
-        stopScreenShareTrack()
+        suppressRenegotiation = true
+        try {
+            stopCameraTrack()
+            stopScreenShareTrack()
 
-        val capturer = ScreenCapturerAndroid(
-            mediaProjectionData,
-            object : MediaProjection.Callback() {
-                override fun onStop() {
-                    stopScreenShareTrack()
-                    listener.onScreenCaptureStopped()
+            val capturer = ScreenCapturerAndroid(
+                mediaProjectionData,
+                object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        stopScreenShareTrack()
+                        listener.onScreenCaptureStopped()
+                    }
                 }
-            }
-        )
-        screenCapturer = capturer
+            )
+            screenCapturer = capturer
 
-        val helper = SurfaceTextureHelper.create("AirLinkRemoteScreen", eglBase.eglBaseContext)
-        screenTextureHelper = helper
+            val helper = SurfaceTextureHelper.create("AirLinkRemoteScreen", eglBase.eglBaseContext)
+            screenTextureHelper = helper
 
-        val source = f.createVideoSource(true)
-        screenVideoSource = source
-        capturer.initialize(helper, context, source.capturerObserver)
+            val source = f.createVideoSource(true)
+            screenVideoSource = source
+            capturer.initialize(helper, context, source.capturerObserver)
 
-        val (w, h) = computeScreenDimensions()
-        capturer.startCapture(w, h, 15)
+            val (w, h) = computeScreenDimensions()
+            capturer.startCapture(w, h, 15)
 
-        val track = f.createVideoTrack("airlink_remote_screen", source)
-        screenVideoTrack = track
-        screenVideoSender = pc.addTrack(track, listOf("airlink_screen_stream"))
-        applyMaxBitrate(screenVideoSender, 1_500_000)
+            val track = f.createVideoTrack("airlink_remote_screen", source)
+            screenVideoTrack = track
+            screenVideoSender = pc.addTrack(track, listOf("airlink_screen_stream"))
+            applyMaxBitrate(screenVideoSender, 1_500_000)
 
-        createOffer(iceRestart = false)
+            createOffer(iceRestart = false)
+        } finally {
+            suppressRenegotiation = false
+        }
     }
 
     fun updateScreenResolutionOrBitrate(maxWidth: Int, fps: Int, maxBitrateBps: Int) {
@@ -345,38 +388,43 @@ class WebRtcPeerManager(
     ): Boolean {
         val pc = peerConnection ?: return false
         val f = factory ?: return false
-        stopScreenShareTrack()
-        stopCameraTrack()
+        suppressRenegotiation = true
+        try {
+            stopScreenShareTrack()
+            stopCameraTrack()
 
-        val enumerator = Camera2Enumerator(context)
-        val capturer = createCameraCapturer(enumerator, frontFacing) ?: run {
-            listener.onError("No matching camera hardware found.")
-            return false
+            val enumerator = Camera2Enumerator(context)
+            val capturer = createCameraCapturer(enumerator, frontFacing) ?: run {
+                listener.onError("No matching camera hardware found.")
+                return false
+            }
+            cameraCapturer = capturer
+
+            val helper = SurfaceTextureHelper.create("AirLinkRemoteCamera", eglBase.eglBaseContext)
+            cameraTextureHelper = helper
+
+            val source = f.createVideoSource(false)
+            cameraVideoSource = source
+            capturer.initialize(helper, context, source.capturerObserver)
+            capturer.startCapture(width, height, fps)
+
+            val track = f.createVideoTrack("airlink_remote_camera", source)
+            cameraVideoTrack = track
+            cameraVideoSender = pc.addTrack(track, listOf("airlink_camera_stream"))
+            applyMaxBitrate(cameraVideoSender, 1_200_000)
+
+            if (includeAudio &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                attachCleanAudioTrack(pc, f, "airlink_camera_stream")
+            }
+
+            createOffer(iceRestart = false)
+            return true
+        } finally {
+            suppressRenegotiation = false
         }
-        cameraCapturer = capturer
-
-        val helper = SurfaceTextureHelper.create("AirLinkRemoteCamera", eglBase.eglBaseContext)
-        cameraTextureHelper = helper
-
-        val source = f.createVideoSource(false)
-        cameraVideoSource = source
-        capturer.initialize(helper, context, source.capturerObserver)
-        capturer.startCapture(width, height, fps)
-
-        val track = f.createVideoTrack("airlink_remote_camera", source)
-        cameraVideoTrack = track
-        cameraVideoSender = pc.addTrack(track, listOf("airlink_camera_stream"))
-        applyMaxBitrate(cameraVideoSender, 1_200_000)
-
-        if (includeAudio &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            attachCleanAudioTrack(pc, f, "airlink_camera_stream")
-        }
-
-        createOffer(iceRestart = false)
-        return true
     }
 
     fun startAudioOnlyTrack(): Boolean {
@@ -388,10 +436,15 @@ class WebRtcPeerManager(
             listener.onError("RECORD_AUDIO permission not granted on child phone.")
             return false
         }
-        stopAudioTrackOnly()
-        attachCleanAudioTrack(pc, f, "airlink_audio_stream")
-        createOffer(iceRestart = false)
-        return true
+        suppressRenegotiation = true
+        try {
+            stopAudioTrackOnly()
+            attachCleanAudioTrack(pc, f, "airlink_audio_stream")
+            createOffer(iceRestart = false)
+            return true
+        } finally {
+            suppressRenegotiation = false
+        }
     }
 
     fun stopAudioTrackOnly() {
@@ -406,21 +459,26 @@ class WebRtcPeerManager(
     fun setAudioEnabled(enabled: Boolean): Boolean {
         val pc = peerConnection ?: return false
         val f = factory ?: return false
-        if (enabled) {
-            if (audioTrack != null) {
-                audioTrack?.setEnabled(true)
+        suppressRenegotiation = true
+        try {
+            if (enabled) {
+                if (audioTrack != null) {
+                    audioTrack?.setEnabled(true)
+                    return true
+                }
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) return false
+                attachCleanAudioTrack(pc, f, "airlink_camera_stream")
+                createOffer(iceRestart = false)
+                return true
+            } else {
+                stopAudioTrackOnly()
+                createOffer(iceRestart = false)
                 return true
             }
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
-                PackageManager.PERMISSION_GRANTED
-            ) return false
-            attachCleanAudioTrack(pc, f, "airlink_camera_stream")
-            createOffer(iceRestart = false)
-            return true
-        } else {
-            stopAudioTrackOnly()
-            createOffer(iceRestart = false)
-            return true
+        } finally {
+            suppressRenegotiation = false
         }
     }
 
@@ -602,6 +660,10 @@ class WebRtcPeerManager(
     }
 
     fun closePeerConnection() {
+        synchronized(pendingIceLock) {
+            hasRemoteDescription = false
+            pendingIceCandidates.clear()
+        }
         stopScreenShareTrack()
         stopCameraTrack()
         runCatching { controlChannel?.close(); controlChannel?.dispose() }

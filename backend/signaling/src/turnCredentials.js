@@ -9,6 +9,9 @@ export function buildIceConfig({
   stunUrls = [],
   turnUrls = [],
   turnSharedSecret = "",
+  staticTurnUrls = [],
+  staticTurnUsername = "",
+  staticTurnCredential = "",
   ttlSeconds = 900,
   nowMs = Date.now()
 }) {
@@ -31,6 +34,14 @@ export function buildIceConfig({
       urls: turnUrls,
       username,
       credential
+    });
+  }
+
+  if (staticTurnUrls.length > 0 && staticTurnUsername && staticTurnCredential) {
+    iceServers.push({
+      urls: staticTurnUrls,
+      username: staticTurnUsername,
+      credential: staticTurnCredential
     });
   }
 

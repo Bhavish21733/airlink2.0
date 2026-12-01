@@ -279,7 +279,15 @@ class DeviceRegistryRepository(
                 }
             }
             if (servers.isEmpty()) {
-                servers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+                servers.add(
+                    PeerConnection.IceServer.builder(
+                        listOf(
+                            "stun:stun.l.google.com:19302",
+                            "stun:stun1.l.google.com:19302",
+                            "stun:stun.cloudflare.com:3478"
+                        )
+                    ).createIceServer()
+                )
             }
             return IceConfigBundle(
                 iceServers = servers,
