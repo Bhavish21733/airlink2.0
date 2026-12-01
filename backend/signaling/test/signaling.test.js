@@ -250,11 +250,33 @@ test("Unauthenticated WebSocket closes on invalid auth or timeout", async (t) =>
 });
 
 test("PC Browser <-> Managed Android signaling relays SDP/ICE, blocks cross-user hijack, and notifies on disconnect", async (t) => {
-  const { instance } = makeHarness();
+  const { instance, pairingStore } = makeHarness();
   const port = await instance.listen(0);
   t.after(() => instance.close());
 
   const wsUrl = `ws://127.0.0.1:${port}`;
+
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "alice-phone",
+    deviceName: "Alice Pixel",
+    role: "managed",
+    platform: "android"
+  });
+  await pairingStore.registerDevice({
+    uid: "uid-bob",
+    deviceId: "bob-browser",
+    deviceName: "Bob Chrome",
+    role: "controller",
+    platform: "web"
+  });
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "alice-browser",
+    deviceName: "Chrome Desktop",
+    role: "controller",
+    platform: "web"
+  });
 
   // 1. Managed Android phone connects
   const phone = await openWs(wsUrl);
@@ -337,16 +359,33 @@ test("PC Browser <-> Managed Android signaling relays SDP/ICE, blocks cross-user
   assert.equal(reqAtPhone.type, "session-request");
   assert.equal(reqAtPhone.fromDeviceId, "alice-browser");
   assert.equal(reqAtPhone.fromClientType, "web");
+  assert.ok(reqAtPhone.sessionId);
 
-  phone.send(JSON.stringify({ type: "session-accept", toDeviceId: "alice-browser" }));
+  phone.send(JSON.stringify({
+    type: "session-accept",
+    toDeviceId: "alice-browser",
+    sessionId: reqAtPhone.sessionId
+  }));
   const accAtWeb = await aliceWeb.nextMessage();
   assert.equal(accAtWeb.type, "session-accept");
+  assert.equal(accAtWeb.sessionId, reqAtPhone.sessionId);
 
-  aliceWeb.send(JSON.stringify({ type: "offer", toDeviceId: "alice-phone", sdp: "fake-offer-sdp" }));
+  aliceWeb.send(JSON.stringify({
+    type: "offer",
+    toDeviceId: "alice-phone",
+    sessionId: reqAtPhone.sessionId,
+    sdp: "fake-offer-sdp"
+  }));
   const offerAtPhone = await phone.nextMessage();
   assert.equal(offerAtPhone.sdp, "fake-offer-sdp");
+  assert.equal(offerAtPhone.sessionId, reqAtPhone.sessionId);
 
-  phone.send(JSON.stringify({ type: "answer", toDeviceId: "alice-browser", sdp: "fake-answer-sdp" }));
+  phone.send(JSON.stringify({
+    type: "answer",
+    toDeviceId: "alice-browser",
+    sessionId: reqAtPhone.sessionId,
+    sdp: "fake-answer-sdp"
+  }));
   const ansAtWeb = await aliceWeb.nextMessage();
   assert.equal(ansAtWeb.sdp, "fake-answer-sdp");
 
@@ -354,6 +393,7 @@ test("PC Browser <-> Managed Android signaling relays SDP/ICE, blocks cross-user
     JSON.stringify({
       type: "ice-candidate",
       toDeviceId: "alice-phone",
+      sessionId: reqAtPhone.sessionId,
       candidate: { candidate: "candidate:1 1 udp 2130706431 1.2.3.4 5000 typ srflx" }
     })
   );
@@ -361,13 +401,19 @@ test("PC Browser <-> Managed Android signaling relays SDP/ICE, blocks cross-user
   assert.equal(iceAtPhone.type, "ice-candidate");
 
   // 5b. Clean 'bye' relays to target device and ends link
-  aliceWeb.send(JSON.stringify({ type: "bye", toDeviceId: "alice-phone" }));
+  aliceWeb.send(JSON.stringify({
+    type: "bye",
+    toDeviceId: "alice-phone",
+    sessionId: reqAtPhone.sessionId
+  }));
   const byeAtPhone = await phone.nextMessage();
   assert.equal(byeAtPhone.type, "bye");
 
   // Re-establish session link, then drop managed phone to verify peer-offline notification
   aliceWeb.send(JSON.stringify({ type: "session-request", toDeviceId: "alice-phone" }));
-  await phone.nextMessage();
+  const req2 = await phone.nextMessage();
+  phone.send(JSON.stringify({ type: "session-accept", toDeviceId: "alice-browser", sessionId: req2.sessionId }));
+  await aliceWeb.nextMessage();
 
   // 6. Managed phone disconnects -> browser receives peer-offline for reconnection/UI state
   phone.close();
@@ -397,6 +443,13 @@ test("Android-to-Android controller uses the exact same protocol and wake API re
     role: "managed",
     platform: "android",
     fcmToken: "fcm-token-123"
+  });
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "parent-android-1",
+    deviceName: "Pixel Parent",
+    role: "controller",
+    platform: "android"
   });
 
   const wakeRes = await fetch(`http://127.0.0.1:${port}/api/devices/wake`, {
@@ -456,6 +509,21 @@ test("Revoking device access cancels grants, closes live session, and blocks rel
   t.after(() => instance.close());
   const base = `http://127.0.0.1:${port}`;
 
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "alice-managed-9",
+    deviceName: "Alice Managed",
+    role: "managed",
+    platform: "android"
+  });
+  await pairingStore.registerDevice({
+    uid: "uid-bob",
+    deviceId: "bob-web-9",
+    deviceName: "Bob Web",
+    role: "controller",
+    platform: "web"
+  });
+
   const createRes = await fetch(`${base}/api/pairing/create`, {
     method: "POST",
     headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
@@ -507,4 +575,186 @@ test("Revoking device access cancels grants, closes live session, and blocks rel
     body: JSON.stringify({ purchaseToken: "tok-sub", productId: "airlink_pro_monthly" })
   });
   assert.equal(billRes.status, 501);
+});
+
+test("Hardened device registration, role checks, session state machine, and same-UID revocation enforcement", async (t) => {
+  let wakeCount = 0;
+  const { instance, pairingStore } = makeHarness({
+    sendPushWake: async () => {
+      wakeCount++;
+      return { sent: true };
+    }
+  });
+  const port = await instance.listen(0);
+  t.after(() => instance.close());
+  const base = `http://127.0.0.1:${port}`;
+  const wsUrl = `ws://127.0.0.1:${port}`;
+
+  // 1. Unregistered device cannot authenticate on WebSocket
+  const unregWs = await openWs(wsUrl);
+  unregWs.send(JSON.stringify({
+    type: "auth",
+    token: "tok-alice",
+    deviceId: "rogue-unregistered",
+    clientType: "android",
+    role: "controller"
+  }));
+  const unregErr = await unregWs.nextMessage();
+  assert.equal(unregErr.type, "error");
+  assert.equal(unregErr.code, 4403);
+
+  // Register managed device and two controllers under same UID
+  const regManaged = await fetch(`${base}/api/devices/register`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      deviceId: "child-1",
+      deviceName: "Child Phone",
+      role: "managed",
+      platform: "android",
+      fcmToken: "fcm-child-1",
+      allowedControllerIds: ["parent-1"]
+    })
+  });
+  assert.equal(regManaged.status, 200);
+
+  await fetch(`${base}/api/devices/register`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      deviceId: "parent-1",
+      deviceName: "Parent Phone",
+      role: "controller",
+      platform: "android"
+    })
+  });
+
+  await fetch(`${base}/api/devices/register`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      deviceId: "parent-blocked",
+      deviceName: "Unapproved Parent",
+      role: "controller",
+      platform: "android"
+    })
+  });
+
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "child-2",
+    deviceName: "Second Child",
+    role: "managed",
+    platform: "android"
+  });
+
+  // 2. Conflicting role claim on WS auth is rejected
+  const roleConflictWs = await openWs(wsUrl);
+  roleConflictWs.send(JSON.stringify({
+    type: "auth",
+    token: "tok-alice",
+    deviceId: "parent-1",
+    clientType: "android",
+    role: "managed"
+  }));
+  const conflictErr = await roleConflictWs.nextMessage();
+  assert.equal(conflictErr.type, "error");
+  assert.equal(conflictErr.code, 4403);
+
+  // Connect valid sockets
+  const child1Ws = await openWs(wsUrl);
+  const child2Ws = await openWs(wsUrl);
+  const parent1Ws = await openWs(wsUrl);
+  const parentBlockedWs = await openWs(wsUrl);
+
+  child1Ws.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "child-1", clientType: "android", role: "managed" }));
+  child2Ws.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "child-2", clientType: "android", role: "managed" }));
+  parent1Ws.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "parent-1", clientType: "android", role: "controller" }));
+  parentBlockedWs.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "parent-blocked", clientType: "android", role: "controller" }));
+
+  await child1Ws.nextMessage();
+  await child2Ws.nextMessage();
+  await parent1Ws.nextMessage();
+  await parentBlockedWs.nextMessage();
+
+  // 3. Same-UID controller NOT in allowedControllerIds cannot discover, wake, or connect to child-1
+  parentBlockedWs.send(JSON.stringify({ type: "session-request", toDeviceId: "child-1" }));
+  const blockedReqErr = await parentBlockedWs.nextMessage();
+  assert.equal(blockedReqErr.type, "error");
+  assert.equal(blockedReqErr.code, 4403);
+
+  const wakeBlocked = await fetch(`${base}/api/devices/wake`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({ fromDeviceId: "parent-blocked", targetDeviceId: "child-1" })
+  });
+  assert.equal(wakeBlocked.status, 403);
+  assert.equal(wakeCount, 0);
+
+  // 4. Same-role managed -> managed session-request is blocked
+  child1Ws.send(JSON.stringify({ type: "session-request", toDeviceId: "child-2" }));
+  const sameRoleErr = await child1Ws.nextMessage();
+  assert.equal(sameRoleErr.type, "error");
+  assert.equal(sameRoleErr.code, 4403);
+
+  // 5. Offer before session-request / session-accept is rejected (4403)
+  parent1Ws.send(JSON.stringify({ type: "offer", toDeviceId: "child-1", sdp: "premature-sdp" }));
+  const preOfferErr = await parent1Ws.nextMessage();
+  assert.equal(preOfferErr.type, "error");
+  assert.equal(preOfferErr.code, 4403);
+
+  // 6. Controller sends session-request, offer while still pending is STILL rejected until managed accepts
+  parent1Ws.send(JSON.stringify({ type: "session-request", toDeviceId: "child-1" }));
+  const reqMsg = await child1Ws.nextMessage();
+  assert.equal(reqMsg.type, "session-request");
+  assert.ok(reqMsg.sessionId);
+
+  parent1Ws.send(JSON.stringify({ type: "offer", toDeviceId: "child-1", sessionId: reqMsg.sessionId, sdp: "still-pending" }));
+  const pendingOfferErr = await parent1Ws.nextMessage();
+  assert.equal(pendingOfferErr.type, "error");
+  assert.equal(pendingOfferErr.code, 4403);
+
+  // 7. Managed accepts -> stale/mismatched sessionId is rejected; matching sessionId relays offer
+  child1Ws.send(JSON.stringify({ type: "session-accept", toDeviceId: "parent-1", sessionId: reqMsg.sessionId }));
+  const accMsg = await parent1Ws.nextMessage();
+  assert.equal(accMsg.sessionId, reqMsg.sessionId);
+
+  parent1Ws.send(JSON.stringify({ type: "offer", toDeviceId: "child-1", sessionId: "stale-session-id", sdp: "bad" }));
+  const staleErr = await parent1Ws.nextMessage();
+  assert.equal(staleErr.type, "error");
+  assert.equal(staleErr.code, 4403);
+
+  parent1Ws.send(JSON.stringify({ type: "offer", toDeviceId: "child-1", sessionId: reqMsg.sessionId, sdp: "valid-sdp" }));
+  const validOffer = await child1Ws.nextMessage();
+  assert.equal(validOffer.sdp, "valid-sdp");
+
+  // 8. Same-UID device revocation blocks subsequent WS auth even if re-registered without explicitRestore
+  const revokeSameUid = await fetch(`${base}/api/pairing/revoke`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({ targetDeviceId: "parent-1" })
+  });
+  assert.equal(revokeSameUid.status, 200);
+  const p1Revoked = await parent1Ws.nextMessage();
+  assert.equal(p1Revoked.type, "session-revoked");
+
+  await fetch(`${base}/api/devices/register`, {
+    method: "POST",
+    headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      deviceId: "parent-1",
+      deviceName: "Parent Phone",
+      role: "controller",
+      platform: "android"
+    })
+  });
+  const reconnectRevoked = await openWs(wsUrl);
+  reconnectRevoked.send(JSON.stringify({ type: "auth", token: "tok-alice", deviceId: "parent-1", clientType: "android", role: "controller" }));
+  const revAuthErr = await reconnectRevoked.nextMessage();
+  assert.equal(revAuthErr.type, "error");
+  assert.equal(revAuthErr.code, 4403);
+
+  child1Ws.close();
+  child2Ws.close();
+  parentBlockedWs.close();
 });

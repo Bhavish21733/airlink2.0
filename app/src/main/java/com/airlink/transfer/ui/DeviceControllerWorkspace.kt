@@ -134,7 +134,10 @@ fun DeviceControllerWorkspace(
         val health = if (localState.connectionHealthy) "Wi-Fi Live" else "Reconnecting..."
         "$health · Battery ${localState.batteryPercent}% · ${formatHumanBytes(localState.freeBytes)} free"
     } else {
-        "${remote.phase.label} · ${remote.activeIceCandidateType.ifBlank { "Encrypted WebRTC" }}"
+        val pathSummary = remote.activeIceCandidateType.ifBlank {
+            if (remote.isTurnConfigured) "TURN Ready (${remote.turnMode})" else "STUN-only (No TURN)"
+        }
+        "${remote.phase.label} · $pathSummary"
     }
     val statusNote = if (isLocalMode) localState.statusMessage else remote.statusMessage
     val errorNote = if (isLocalMode) localState.errorMessage else remote.errorMessage

@@ -35,7 +35,7 @@ class DeviceRegistryRepository(
         return runCatching { FirebaseFirestore.getInstance() }.getOrNull()
     }
 
-    suspend fun registerCurrentDevice(role: RemoteRole): Result<Unit> {
+    suspend fun registerCurrentDevice(role: RemoteRole, explicitRestore: Boolean = false): Result<Unit> {
         val uid = authRepo.currentUid()
             ?: return Result.failure(IllegalStateException("Sign in first."))
         val db = firestoreOrNull()
@@ -43,25 +43,70 @@ class DeviceRegistryRepository(
 
         val deviceId = authRepo.getOrCreateDeviceId()
         val fcmToken = fetchOrCachedFcmToken()
+        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
+        val childAuth = com.airlink.transfer.remote.security.ChildAuthorizationStore(context).load()
 
         val payload = hashMapOf<String, Any>(
-            "deviceName" to "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            "deviceName" to deviceName,
             "role" to role.wireValue,
             "platform" to "android",
+            "authorizedUids" to listOf(uid),
             "updatedAt" to System.currentTimeMillis().toString()
         )
         if (!fcmToken.isNullOrBlank()) {
             payload["fcmToken"] = fcmToken
         }
+        if (role == RemoteRole.MANAGED) {
+            payload["allowedControllerIds"] = childAuth.allowedControllerIds
+            payload["restrictAllowedControllers"] = childAuth.restrictToAllowedControllers
+        }
+        if (explicitRestore) {
+            payload["revoked"] = false
+        }
 
-        return try {
-            db.collection("users").document(uid)
-                .collection("devices").document(deviceId)
+        val fsResult = runCatching {
+            db.collection("users")
+                .document(uid)
+                .collection("devices")
+                .document(deviceId)
                 .set(payload, SetOptions.merge())
                 .awaitResult()
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+            Unit
+        }
+
+        // Also sync with backend REST signaling registry if configured
+        val wssUrl = prefs.getString("wss_url", "").orEmpty().trim()
+            .ifBlank { com.airlink.transfer.BuildConfig.REMOTE_SIGNALING_WSS_URL }
+        val apiBase = prefs.getString("api_url", "").orEmpty().trim()
+            .ifBlank { prefs.getString("api_base_url", "").orEmpty().trim() }
+            .ifBlank { deriveApiBaseFromWss(wssUrl) }
+        if (apiBase.startsWith("https://")) {
+            val token = authRepo.getIdToken()
+            if (!token.isNullOrBlank()) {
+                val body = JSONObject().apply {
+                    put("deviceId", deviceId)
+                    put("deviceName", deviceName)
+                    put("role", role.wireValue)
+                    put("platform", "android")
+                    if (!fcmToken.isNullOrBlank()) put("fcmToken", fcmToken)
+                    if (role == RemoteRole.MANAGED) {
+                        put("allowedControllerIds", org.json.JSONArray(childAuth.allowedControllerIds))
+                    }
+                    put("explicitRestore", explicitRestore)
+                }
+                postAuthedJson(apiBase, "/api/devices/register", token, body)
+            }
+        }
+
+        return fsResult
+    }
+
+    private fun deriveApiBaseFromWss(wssUrl: String): String {
+        val clean = wssUrl.trim().trimEnd('/')
+        return when {
+            clean.startsWith("wss://", ignoreCase = true) -> "https://" + clean.substring(6)
+            clean.startsWith("ws://", ignoreCase = true) -> "http://" + clean.substring(5)
+            else -> ""
         }
     }
 
@@ -192,6 +237,9 @@ class DeviceRegistryRepository(
             val token = authRepo.getIdToken()
                 ?: return@withContext Result.failure(IllegalStateException("Authentication required."))
             val cleanBase = apiBaseUrl.trimEnd('/')
+            if (!com.airlink.transfer.remote.security.NetworkTransportPolicy.isSecureRemoteUrl(cleanBase)) {
+                return@withContext Result.failure(IllegalStateException("Remote API URL must use https:// for public hosts."))
+            }
             val req = Request.Builder()
                 .url("$cleanBase/api/ice-config")
                 .addHeader("Authorization", "Bearer $token")
@@ -220,6 +268,9 @@ class DeviceRegistryRepository(
         val cleanBase = apiBaseUrl.trimEnd('/')
         if (cleanBase.isBlank()) {
             return Result.failure(IllegalStateException("Signaling API URL is empty."))
+        }
+        if (!com.airlink.transfer.remote.security.NetworkTransportPolicy.isSecureRemoteUrl(cleanBase)) {
+            return Result.failure(IllegalStateException("Remote API URL must use https:// for public hosts."))
         }
         val req = Request.Builder()
             .url("$cleanBase$path")
@@ -289,10 +340,15 @@ class DeviceRegistryRepository(
                     ).createIceServer()
                 )
             }
+            val hasTurn = servers.any { server ->
+                server.urls.any { u -> u.startsWith("turn:", ignoreCase = true) || u.startsWith("turns:", ignoreCase = true) }
+            }
             return IceConfigBundle(
                 iceServers = servers,
                 ttlSeconds = json.optInt("ttlSeconds", 900),
-                expiresAt = json.optString("expiresAt", "")
+                expiresAt = json.optString("expiresAt", ""),
+                turnConfigured = json.optBoolean("turnConfigured", hasTurn),
+                turnMode = json.optString("turnMode", if (hasTurn) "configured" else "stun-only")
             )
         }
     }

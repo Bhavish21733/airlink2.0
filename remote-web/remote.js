@@ -14,6 +14,8 @@
   let controlDc = null;
   let fileDc = null;
   let targetDeviceId = "";
+  let currentSessionId = "";
+  let makingOffer = false;
   let negotiationTimer = null;
   let activeCategory = "airlink";
   let activeTransferId = null;
@@ -140,7 +142,26 @@
     devicesSection.classList.remove("hidden");
     signoutBtn.classList.remove("hidden");
 
+    await registerWebDevice();
     connectSignaling();
+  }
+
+  async function registerWebDevice() {
+    try {
+      await fetch(`${apiBase()}/api/devices/register`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          deviceId: controllerDeviceId,
+          deviceName: "Browser Dashboard",
+          role: "controller",
+          platform: "web"
+        })
+      });
+    } catch (_) {}
   }
 
   async function refreshFirebaseToken() {
@@ -187,23 +208,37 @@
           renderPeers(msg.peers || []);
           break;
         case "session-accept":
+          if (msg.sessionId) currentSessionId = msg.sessionId;
           await startPeerConnection(true);
           break;
         case "session-reject":
           clearTimeout(negotiationTimer);
+          currentSessionId = "";
           sessionStatus.textContent = "Connection request declined by managed device.";
           break;
         case "offer":
+          if (msg.sessionId && currentSessionId && msg.sessionId !== currentSessionId) break;
+          if (msg.sessionId && !currentSessionId) currentSessionId = msg.sessionId;
           if (!pc) await startPeerConnection(false);
+          if (makingOffer) break;
           await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
           const ans = await pc.createAnswer();
           await pc.setLocalDescription(ans);
-          ws.send(JSON.stringify({ type: "answer", toDeviceId: msg.fromDeviceId, sdp: ans.sdp }));
+          ws.send(JSON.stringify({
+            type: "answer",
+            toDeviceId: msg.fromDeviceId,
+            sessionId: currentSessionId || undefined,
+            sdp: pc.localDescription?.sdp || ans.sdp
+          }));
           break;
         case "answer":
-          if (pc) await pc.setRemoteDescription({ type: "answer", sdp: msg.sdp });
+          if (msg.sessionId && currentSessionId && msg.sessionId !== currentSessionId) break;
+          if (pc && pc.signalingState === "have-local-offer") {
+            await pc.setRemoteDescription({ type: "answer", sdp: msg.sdp });
+          }
           break;
         case "ice-candidate":
+          if (msg.sessionId && currentSessionId && msg.sessionId !== currentSessionId) break;
           if (pc && msg.candidate) await pc.addIceCandidate(msg.candidate);
           break;
         case "peer-offline":
@@ -218,6 +253,7 @@
           break;
         case "error":
           if (msg.code === 4401 && (await refreshFirebaseToken())) {
+            await registerWebDevice();
             ws.close();
           } else {
             sessionStatus.textContent = `Error: ${msg.error}`;
@@ -229,11 +265,12 @@
     ws.onclose = () => {
       if (!shouldStayConnected) return;
       reconnectAttempts++;
-      const delayMs = Math.min(30000, 2000 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)));
+      const baseMs = Math.min(30000, 2000 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)));
+      const jitterMs = Math.floor(Math.random() * 1000);
       connBadge.textContent = `Reconnecting (#${reconnectAttempts})...`;
       setTimeout(() => {
         if (shouldStayConnected) connectSignaling();
-      }, delayMs);
+      }, baseMs + jitterMs);
     };
   }
 
@@ -307,6 +344,7 @@
         ws.send(JSON.stringify({
           type: "ice-candidate",
           toDeviceId: targetDeviceId,
+          sessionId: currentSessionId || undefined,
           candidate: ev.candidate
         }));
       }
@@ -335,10 +373,20 @@
         await detectCandidatePath();
       } else if (state === "disconnected") {
         sessionStatus.textContent = "ICE interrupted, attempting ICE restart...";
-        if (isInitiator) {
-          const offer = await pc.createOffer({ iceRestart: true });
-          await pc.setLocalDescription(offer);
-          ws.send(JSON.stringify({ type: "offer", toDeviceId: targetDeviceId, sdp: offer.sdp }));
+        if (isInitiator && !makingOffer) {
+          makingOffer = true;
+          try {
+            const offer = await pc.createOffer({ iceRestart: true });
+            await pc.setLocalDescription(offer);
+            ws.send(JSON.stringify({
+              type: "offer",
+              toDeviceId: targetDeviceId,
+              sessionId: currentSessionId || undefined,
+              sdp: pc.localDescription?.sdp || offer.sdp
+            }));
+          } finally {
+            makingOffer = false;
+          }
         }
       } else if (state === "failed") {
         sessionStatus.textContent = "WebRTC ICE failed. Try Force TURN Relay.";
@@ -350,9 +398,19 @@
       fileDc = pc.createDataChannel("file_transfer", { ordered: true });
       wireDataChannels();
 
-      const offer = await pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: true });
-      await pc.setLocalDescription(offer);
-      ws.send(JSON.stringify({ type: "offer", toDeviceId: targetDeviceId, sdp: offer.sdp }));
+      makingOffer = true;
+      try {
+        const offer = await pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: true });
+        await pc.setLocalDescription(offer);
+        ws.send(JSON.stringify({
+          type: "offer",
+          toDeviceId: targetDeviceId,
+          sessionId: currentSessionId || undefined,
+          sdp: pc.localDescription?.sdp || offer.sdp
+        }));
+      } finally {
+        makingOffer = false;
+      }
     } else {
       pc.ondatachannel = (ev) => {
         if (ev.channel.label === "control") controlDc = ev.channel;
@@ -611,6 +669,8 @@
 
   function cleanupSession(reason) {
     clearTimeout(negotiationTimer);
+    makingOffer = false;
+    currentSessionId = "";
     if (pc) pc.close();
     pc = null;
     controlDc = null;
@@ -777,7 +837,13 @@
   };
 
   document.getElementById("disconnect-btn").onclick = () => {
-    if (ws && targetDeviceId) ws.send(JSON.stringify({ type: "bye", toDeviceId: targetDeviceId }));
+    if (ws && targetDeviceId) {
+      ws.send(JSON.stringify({
+        type: "bye",
+        toDeviceId: targetDeviceId,
+        sessionId: currentSessionId || undefined
+      }));
+    }
     cleanupSession("Disconnected.");
     sessionSection.classList.add("hidden");
   };

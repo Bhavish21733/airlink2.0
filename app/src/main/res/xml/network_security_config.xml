@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        Enforce TLS (no cleartext HTTP) for all cloud, auth, signaling, Firebase, and update origins.
+        Android's XML schema does not support CIDR ranges for dynamic hotspot/Wi-Fi LAN IPs
+        (192.168.x.x / 10.x.x.x / 172.16-31.x.x), so local peer HTTP stays allowed at the platform layer
+        while NetworkTransportPolicy enforces HTTPS/WSS in Kotlin for every non-LAN endpoint.
+    -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">onrender.com</domain>
+        <domain includeSubdomains="true">googleapis.com</domain>
+        <domain includeSubdomains="true">firebaseapp.com</domain>
+        <domain includeSubdomains="true">firebaseio.com</domain>
+        <domain includeSubdomains="true">web.app</domain>
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">github.io</domain>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
+        <domain includeSubdomains="true">google.com</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

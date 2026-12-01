@@ -118,6 +118,9 @@ import com.airlink.transfer.remote.firestore.DeviceRegistryRepository
 import com.airlink.transfer.remote.model.IceTransportMode
 import com.airlink.transfer.remote.model.RemotePhase
 import com.airlink.transfer.remote.model.RemoteRole
+import com.airlink.transfer.remote.model.ScreenCaptureMode
+import com.airlink.transfer.remote.security.ChildAuthorizationStore
+import com.airlink.transfer.remote.service.RemoteCameraService
 import com.airlink.transfer.remote.service.RemoteScreenShareService
 import com.airlink.transfer.remote.service.RemoteSessionService
 import com.airlink.transfer.service.CameraStreamHub
@@ -215,7 +218,8 @@ fun AirLinkApp(
                 role = resolvedRole,
                 signalingUrl = savedWss,
                 apiBaseUrl = savedApi,
-                isScreenMirrorArmed = RemoteScreenShareService.activeProjection != null
+                isScreenMirrorArmed = RemoteScreenShareService.isCaptureReady(),
+                screenCaptureMode = RemoteScreenShareService.currentMode() ?: ScreenCaptureMode.STANDARD
             )
         }
         RemoteSessionService.onScreenShareConsentApproved = onRequestRemoteScreenShare
@@ -674,11 +678,13 @@ private fun AuthOnboardingScreen(
                                     errorMessage = ""
                                 )
                             }
-                            registryRepo.registerCurrentDevice(chosenRole)
+                            registryRepo.registerCurrentDevice(chosenRole, explicitRestore = true)
                             if (chosenRole == RemoteRole.CONTROLLER) {
                                 val devs = withContext(Dispatchers.IO) { registryRepo.listAuthorizedDevices() }
                                     .filter { it.role == RemoteRole.MANAGED.wireValue }
                                 ServerState.updateRemote { it.copy(devices = devs) }
+                            } else {
+                                // Clear any stale pause only when explicitly onboarding? Keep explicit user toggle in ChildSetup.
                             }
                             val wss = remote.signalingUrl.ifBlank { BuildConfig.REMOTE_SIGNALING_WSS_URL }
                             if (wss.isNotBlank()) {
@@ -811,9 +817,18 @@ private fun ChildProtectedSetupScreen(
     onOpenUpdate: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val childAuthStore = remember { ChildAuthorizationStore(context) }
+    val registryRepo = remember { DeviceRegistryRepository(context, authRepo) }
     val uiState by ServerState.state.collectAsState()
     val remote = uiState.remote
+    val childAuth = remote.childAuth
     val updateState by AppUpdateManager.state.collectAsState()
+    var newControllerIdInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        childAuthStore.save(childAuthStore.load())
+    }
 
     val hasCam = remember(refreshTick) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -821,7 +836,6 @@ private fun ChildProtectedSetupScreen(
     val hasMic = remember(refreshTick) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
-    val hasOverlay = remember(refreshTick) { Settings.canDrawOverlays(context) }
     val hasMedia = remember(refreshTick) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
@@ -834,7 +848,7 @@ private fun ChildProtectedSetupScreen(
         pm.isIgnoringBatteryOptimizations(context.packageName)
     }
     val notifEnabled = remember(refreshTick) { NotificationSyncService.isEnabled(context) }
-    val screenArmed = remote.isScreenMirrorArmed || RemoteScreenShareService.activeProjection != null
+    val screenArmed = remote.isScreenMirrorArmed && RemoteScreenShareService.isCaptureReady()
 
     val isParentControllingNow =
         remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
@@ -871,6 +885,7 @@ private fun ChildProtectedSetupScreen(
                         ) {
                             Text(
                                 when {
+                                    childAuth.remoteAccessPaused -> "Paused"
                                     isParentControllingNow -> "Parent Live"
                                     remote.isStandbyActive -> "Online"
                                     else -> "Offline"
@@ -883,7 +898,7 @@ private fun ChildProtectedSetupScreen(
                         }
                     }
                     Text(
-                        "Finish items 1-5 once — they stay permanent even after phone restarts or hiding the app icon. Only Screen Mirror Guard resets after a reboot (Android OS rule).",
+                        "Manage explicit remote permissions below. On Android 14–16, camera & mic require AirLink in foreground, and Continuous Screen Sharing keeps a visible notification until stopped or rebooted.",
                         color = Color.White.copy(alpha = 0.9f),
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -891,34 +906,231 @@ private fun ChildProtectedSetupScreen(
             }
         }
 
-        // 1-Time Child Permissions Setup Card
+        if (remote.pendingConsent != null || remote.pendingActionMessage.isNotBlank()) {
+            item {
+                Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                    WhiteGroupCard(isDarkMode = isDarkMode) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Pending Parent Action", fontWeight = FontWeight.Bold, color = Color(0xFFB45309))
+                            Text(
+                                remote.pendingActionMessage.ifBlank {
+                                    "Controller ${remote.pendingConsent?.fromDeviceId.orEmpty()} requested ${remote.pendingConsent?.requestType.orEmpty()}."
+                                },
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (remote.pendingConsent != null) {
+                                    Button(
+                                        onClick = { RemoteSessionService.activeInstance?.respondToConsent(true) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0CA678))
+                                    ) {
+                                        Text("Allow Now")
+                                    }
+                                    OutlinedButton(onClick = { RemoteSessionService.activeInstance?.respondToConsent(false) }) {
+                                        Text("Decline")
+                                    }
+                                } else {
+                                    OutlinedButton(onClick = {
+                                        ServerState.updateRemote { it.copy(pendingActionMessage = "") }
+                                    }) {
+                                        Text("Dismiss")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // System Permissions & Screen Share Mode Card
         item {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 WhiteGroupCard(isDarkMode = isDarkMode) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("One-Time Child Setup", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                        Text("Device Permissions & Screen Mode", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
 
                         PermissionCheckLine("1. Camera (Rear & Front)", hasCam, onAllow = onRequestCameraMic)
                         PermissionCheckLine("2. Microphone (One-Way Audio)", hasMic, onAllow = onRequestCameraMic)
-                        PermissionCheckLine("3. Background Camera/Mic (Overlay)", hasOverlay) {
-                            context.startActivity(
-                                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
-                            )
-                        }
-                        PermissionCheckLine("4. Photos, Videos & Files", hasMedia, onAllow = onRequestMedia)
-                        PermissionCheckLine("5. Unrestricted Battery (Stay Online)", hasBattery) {
+                        Text(
+                            "Android 14–16 note: Screen overlay does not grant background camera/mic access. Remote camera & mic require AirLink to be open in the foreground unless already active.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        PermissionCheckLine("3. Photos, Videos & Files", hasMedia, onAllow = onRequestMedia)
+                        PermissionCheckLine("4. Battery Exemption (Best-Effort Wake)", hasBattery) {
                             runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                         }
-                        PermissionCheckLine(
-                            label = "6. Screen Mirroring Guard (Until Reboot)",
-                            granted = screenArmed,
-                            buttonText = "Enable Once",
-                            onAllow = onArmScreenMirror
+
+                        HorizontalDivider()
+                        Text("Screen Sharing Mode", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            if (screenArmed) {
+                                "Continuous Mode B active (1 VirtualDisplay shared safely across parent reconnects). Persistent notification is shown; uses extra battery."
+                            } else {
+                                "Mode A (Standard) asks permission for each session. Enable Continuous Mode B here so authorized parent reconnects reuse 1 VirtualDisplay until stopped or rebooted."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (!screenArmed) {
+                                Button(
+                                    onClick = onArmScreenMirror,
+                                    enabled = childAuth.allowScreenSharing && !childAuth.remoteAccessPaused
+                                ) {
+                                    Text("Enable Continuous Mode")
+                                }
+                            } else {
+                                OutlinedButton(onClick = { RemoteScreenShareService.stopAll(context) }) {
+                                    Text("Stop Continuous Mode")
+                                }
+                            }
+                        }
+
                         if (NotificationSyncService.isSupported()) {
-                            PermissionCheckLine("7. Notification Sync (Play Build)", notifEnabled) {
+                            PermissionCheckLine("5. Notification Sync (Play Build)", notifEnabled) {
                                 context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Explicit Child Authorization Toggles & Controller Allowlist Card
+        item {
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                WhiteGroupCard(isDarkMode = isDarkMode) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Owner Access Controls", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+
+                        MenuSwitchItem(
+                            icon = Icons.Default.Videocam,
+                            title = "Allow Remote Rear Camera",
+                            checked = childAuth.allowRearCamera,
+                            onCheckedChange = { allow ->
+                                childAuthStore.update { it.copy(allowRearCamera = allow) }
+                                if (!allow && remote.isRemoteCameraActive && !remote.isCameraFront) {
+                                    RemoteSessionService.stopRemoteCamera()
+                                    context.stopService(Intent(context, RemoteCameraService::class.java))
+                                }
+                            }
+                        )
+                        RowDivider()
+                        MenuSwitchItem(
+                            icon = Icons.Default.Videocam,
+                            title = "Allow Remote Front Camera",
+                            checked = childAuth.allowFrontCamera,
+                            onCheckedChange = { allow ->
+                                childAuthStore.update { it.copy(allowFrontCamera = allow) }
+                                if (!allow && remote.isRemoteCameraActive && remote.isCameraFront) {
+                                    RemoteSessionService.stopRemoteCamera()
+                                    context.stopService(Intent(context, RemoteCameraService::class.java))
+                                }
+                            }
+                        )
+                        RowDivider()
+                        MenuSwitchItem(
+                            icon = Icons.Default.Mic,
+                            title = "Allow One-Way Microphone",
+                            checked = childAuth.allowOneWayMic,
+                            onCheckedChange = { allow ->
+                                childAuthStore.update { it.copy(allowOneWayMic = allow) }
+                                if (!allow) {
+                                    RemoteSessionService.stopRemoteAudioOnly()
+                                    context.stopService(Intent(context, RemoteCameraService::class.java))
+                                }
+                            }
+                        )
+                        RowDivider()
+                        MenuSwitchItem(
+                            icon = Icons.Default.Cast,
+                            title = "Allow Remote Screen Sharing",
+                            checked = childAuth.allowScreenSharing,
+                            onCheckedChange = { allow ->
+                                childAuthStore.update { it.copy(allowScreenSharing = allow) }
+                                if (!allow) {
+                                    RemoteScreenShareService.stopAll(context)
+                                }
+                            }
+                        )
+                        RowDivider()
+                        MenuSwitchItem(
+                            icon = Icons.Default.Shield,
+                            title = "Restrict to Approved Controllers",
+                            checked = childAuth.restrictToAllowedControllers,
+                            onCheckedChange = { restrict ->
+                                childAuthStore.update { it.copy(restrictToAllowedControllers = restrict) }
+                                scope.launch(Dispatchers.IO) { registryRepo.registerCurrentDevice(RemoteRole.MANAGED) }
+                            }
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = newControllerIdInput,
+                                onValueChange = { newControllerIdInput = it },
+                                label = { Text("Controller Device ID") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = {
+                                    val clean = newControllerIdInput.trim()
+                                    if (clean.isNotBlank()) {
+                                        childAuthStore.toggleAllowedController(clean, true)
+                                        newControllerIdInput = ""
+                                        scope.launch(Dispatchers.IO) { registryRepo.registerCurrentDevice(RemoteRole.MANAGED) }
+                                    }
+                                }
+                            ) {
+                                Text("Add")
+                            }
+                        }
+
+                        if (childAuth.allowedControllerIds.isNotEmpty()) {
+                            childAuth.allowedControllerIds.forEach { cid ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(cid, style = MaterialTheme.typography.bodySmall)
+                                    TextButton(onClick = {
+                                        childAuthStore.toggleAllowedController(cid, false)
+                                        scope.launch(Dispatchers.IO) { registryRepo.registerCurrentDevice(RemoteRole.MANAGED) }
+                                    }) {
+                                        Text("Remove", color = Color(0xFFB91C1C))
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider()
+                        Button(
+                            onClick = {
+                                val nextPaused = !childAuth.remoteAccessPaused
+                                childAuthStore.update { it.copy(remoteAccessPaused = nextPaused) }
+                                if (nextPaused) {
+                                    RemoteScreenShareService.stopAll(context)
+                                    context.stopService(Intent(context, RemoteCameraService::class.java))
+                                    RemoteSessionService.activeInstance?.disconnectPeerSession()
+                                } else {
+                                    scope.launch(Dispatchers.IO) {
+                                        registryRepo.registerCurrentDevice(RemoteRole.MANAGED, explicitRestore = true)
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (childAuth.remoteAccessPaused) Color(0xFF0CA678) else Color(0xFFB91C1C)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (childAuth.remoteAccessPaused) "Resume Remote Access" else "Revoke / Pause Remote Access")
                         }
                     }
                 }
@@ -962,7 +1174,9 @@ private fun ChildProtectedSetupScreen(
                         .fillMaxWidth()
                         .border(1.dp, Color(0xFFE5EAF3), RoundedCornerShape(999.dp))
                         .clickable {
-                            context.startService(Intent(context, RemoteScreenShareService::class.java).apply { action = RemoteScreenShareService.ACTION_STOP })
+                            RemoteScreenShareService.stopAll(context)
+                            context.stopService(Intent(context, RemoteCameraService::class.java))
+                            context.startService(Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_STOP })
                             context.startService(Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_STOP })
                             remotePrefs.edit().remove("device_role").apply()
                             authRepo.signOut()
@@ -2071,9 +2285,8 @@ private fun PermissionsDialog(
     val uiState by ServerState.state.collectAsState()
     val hasCam = remember(refreshTick) { ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED }
     val hasMic = remember(refreshTick) { ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED }
-    val hasOverlay = remember(refreshTick) { Settings.canDrawOverlays(context) }
     val notifEnabled = remember(refreshTick) { NotificationSyncService.isEnabled(context) }
-    val screenArmed = uiState.remote.isScreenMirrorArmed || RemoteScreenShareService.activeProjection != null
+    val screenArmed = uiState.remote.isScreenMirrorArmed && RemoteScreenShareService.isCaptureReady()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2082,12 +2295,12 @@ private fun PermissionsDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 PermissionCheckLine("Camera (Rear & Front)", hasCam, onAllow = onRequestCameraMic)
                 PermissionCheckLine("Microphone (One-Way Audio)", hasMic, onAllow = onRequestCameraMic)
-                PermissionCheckLine("Background Camera/Mic (Overlay)", hasOverlay) {
-                    context.startActivity(
-                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
-                    )
-                }
-                PermissionCheckLine("Screen Mirroring Guard", screenArmed, "Enable Once", onArmScreenMirror)
+                Text(
+                    "Note: Camera & Microphone require AirLink to stay foreground-eligible on Android 14–16.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                PermissionCheckLine("Continuous Screen Sharing", screenArmed, "Enable Mode B", onArmScreenMirror)
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Photos & Media")
                     TextButton(onClick = onRequestMedia) { Text("Allow") }

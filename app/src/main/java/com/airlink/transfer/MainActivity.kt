@@ -71,8 +71,11 @@ class MainActivity : ComponentActivity() {
             val serviceIntent = Intent(this, RemoteScreenShareService::class.java).apply {
                 putExtra(RemoteScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(RemoteScreenShareService.EXTRA_RESULT_DATA, result.data)
+                putExtra(RemoteScreenShareService.EXTRA_CONTINUOUS_MODE, false)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
+        } else {
+            RemoteSessionService.activeInstance?.stopRemoteScreenShare()
         }
     }
 
@@ -83,7 +86,7 @@ class MainActivity : ComponentActivity() {
             val serviceIntent = Intent(this, RemoteScreenShareService::class.java).apply {
                 putExtra(RemoteScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(RemoteScreenShareService.EXTRA_RESULT_DATA, result.data)
-                putExtra(RemoteScreenShareService.EXTRA_ARM_ONLY, true)
+                putExtra(RemoteScreenShareService.EXTRA_CONTINUOUS_MODE, true)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
         }

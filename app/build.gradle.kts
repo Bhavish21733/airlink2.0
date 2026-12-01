@@ -38,11 +38,12 @@ android {
 
     defaultConfig {
         val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        val explicitVersionName = System.getenv("AIRLINK_VERSION_NAME")?.takeIf { it.isNotBlank() }
         applicationId = "com.airlink.transfer"
         minSdk = 26
         targetSdk = 36
-        versionCode = ciRunNumber
-        versionName = "1.0.$ciRunNumber"
+        versionCode = maxOf(ciRunNumber, 28)
+        versionName = explicitVersionName ?: "1.0.${maxOf(ciRunNumber, 28)}"
 
         buildConfigField("String", "REMOTE_SIGNALING_WSS_URL", "\"${remoteProp("REMOTE_SIGNALING_WSS_URL")}\"")
         buildConfigField("String", "REMOTE_API_BASE_URL", "\"${remoteProp("REMOTE_API_BASE_URL")}\"")
@@ -173,9 +174,13 @@ dependencies {
     // WebSocket Signaling & REST client
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
+    // Background boot/token sync (Android 14-16 compliant alternative to BOOT_COMPLETED dataSync FGS)
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+
     // WebRTC P2P + TURN media & encrypted DataChannels
     implementation("io.getstream:stream-webrtc-android:1.3.10")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

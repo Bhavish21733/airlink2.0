@@ -24,6 +24,28 @@ export class PairingError extends Error {
   }
 }
 
+const VALID_ROLES = new Set(["controller", "managed"]);
+const VALID_PLATFORMS = new Set(["android", "web"]);
+
+export function areRolesCompatible(roleA, roleB) {
+  return (roleA === "controller" && roleB === "managed") || (roleA === "managed" && roleB === "controller");
+}
+
+function isControllerAllowedByManaged(managedDevice, controllerDeviceId) {
+  if (!managedDevice) return false;
+  if (Array.isArray(managedDevice.revokedControllerIds) && managedDevice.revokedControllerIds.includes(controllerDeviceId)) {
+    return false;
+  }
+  if (
+    (managedDevice.restrictAllowedControllers === true || Array.isArray(managedDevice.allowedControllerIds)) &&
+    Array.isArray(managedDevice.allowedControllerIds) &&
+    managedDevice.allowedControllerIds.length > 0
+  ) {
+    return managedDevice.allowedControllerIds.includes(controllerDeviceId);
+  }
+  return true;
+}
+
 /**
  * Ephemeral store used in unit/integration tests.
  */
@@ -35,16 +57,41 @@ export class InMemoryPairingStore {
     this.devices = new Map();
   }
 
-  async registerDevice({ uid, deviceId, deviceName, role, platform, fcmToken = null }) {
-    this.devices.set(`${uid}:${deviceId}`, {
+  async registerDevice({
+    uid,
+    deviceId,
+    deviceName,
+    role,
+    platform,
+    fcmToken = null,
+    allowedControllerIds = null,
+    revokedControllerIds = null,
+    explicitRestore = false
+  }) {
+    if (!VALID_ROLES.has(role) || !VALID_PLATFORMS.has(platform)) {
+      throw new PairingError(400, "Valid role and platform are required.");
+    }
+    const key = `${uid}:${deviceId}`;
+    const existing = this.devices.get(key);
+    const keepRevoked = existing?.revoked === true && explicitRestore !== true;
+    this.devices.set(key, {
       uid,
       deviceId,
       deviceName,
       role,
       platform,
-      fcmToken,
+      fcmToken: fcmToken ?? existing?.fcmToken ?? null,
+      revoked: keepRevoked,
+      revokedAtMs: keepRevoked ? existing?.revokedAtMs ?? this.nowFn() : null,
+      allowedControllerIds: Array.isArray(allowedControllerIds)
+        ? [...allowedControllerIds]
+        : existing?.allowedControllerIds ?? null,
+      revokedControllerIds: Array.isArray(revokedControllerIds)
+        ? [...revokedControllerIds]
+        : existing?.revokedControllerIds ?? null,
       updatedAtMs: this.nowFn()
     });
+    return this.devices.get(key);
   }
 
   async getDevice({ uid, deviceId }) {
@@ -52,6 +99,16 @@ export class InMemoryPairingStore {
   }
 
   async createCode({ uid, deviceId, deviceName, role, ttlSeconds }) {
+    if (role && role !== "managed") {
+      throw new PairingError(403, "Only managed devices can generate pairing codes.");
+    }
+    const existing = await this.getDevice({ uid, deviceId });
+    if (existing?.revoked === true) {
+      throw new PairingError(403, "Device access has been revoked.");
+    }
+    if (existing && existing.role !== "managed") {
+      throw new PairingError(403, "Only managed devices can generate pairing codes.");
+    }
     const code = generatePairingCode(8);
     const now = this.nowFn();
     const record = {
@@ -110,18 +167,38 @@ export class InMemoryPairingStore {
   }
 
   async canRelay({ uid, fromDeviceId, toDeviceId, peerUid }) {
-    if (peerUid && uid === peerUid) {
+    if (!fromDeviceId || !toDeviceId || fromDeviceId === toDeviceId) {
+      return false;
+    }
+    const targetUid = peerUid || uid;
+    const fromDevice = await this.getDevice({ uid, deviceId: fromDeviceId });
+    const toDevice = await this.getDevice({ uid: targetUid, deviceId: toDeviceId });
+
+    if (!fromDevice || !toDevice) return false;
+    if (fromDevice.revoked === true || toDevice.revoked === true) return false;
+    if (!areRolesCompatible(fromDevice.role, toDevice.role)) return false;
+
+    const managedDevice = fromDevice.role === "managed" ? fromDevice : toDevice;
+    const controllerDeviceId = fromDevice.role === "controller" ? fromDeviceId : toDeviceId;
+    if (!isControllerAllowedByManaged(managedDevice, controllerDeviceId)) {
+      return false;
+    }
+
+    if (uid === targetUid) {
       return true;
     }
+
     for (const grant of this.grants.values()) {
       if (!grant.active) continue;
       const forward =
         grant.controllerUid === uid &&
         grant.controllerDeviceId === fromDeviceId &&
+        grant.ownerUid === targetUid &&
         grant.managedDeviceId === toDeviceId;
       const reverse =
         grant.ownerUid === uid &&
         grant.managedDeviceId === fromDeviceId &&
+        grant.controllerUid === targetUid &&
         grant.controllerDeviceId === toDeviceId;
       if (forward || reverse) return true;
     }
@@ -130,6 +207,7 @@ export class InMemoryPairingStore {
 
   async revokeDevice({ uid, targetDeviceId }) {
     let revokedCount = 0;
+    const now = this.nowFn();
     for (const grant of this.grants.values()) {
       if (
         grant.active &&
@@ -137,8 +215,16 @@ export class InMemoryPairingStore {
         (grant.managedDeviceId === targetDeviceId || grant.controllerDeviceId === targetDeviceId)
       ) {
         grant.active = false;
+        grant.revokedAtMs = now;
         revokedCount++;
       }
+    }
+    const ownedKey = `${uid}:${targetDeviceId}`;
+    const ownedDevice = this.devices.get(ownedKey);
+    if (ownedDevice && !ownedDevice.revoked) {
+      ownedDevice.revoked = true;
+      ownedDevice.revokedAtMs = now;
+      revokedCount++;
     }
     return { revokedCount };
   }
@@ -152,18 +238,43 @@ export class FirestorePairingStore {
     this.db = db;
   }
 
-  async registerDevice({ uid, deviceId, deviceName, role, platform, fcmToken = null }) {
+  async registerDevice({
+    uid,
+    deviceId,
+    deviceName,
+    role,
+    platform,
+    fcmToken = null,
+    allowedControllerIds = null,
+    revokedControllerIds = null,
+    explicitRestore = false
+  }) {
+    if (!VALID_ROLES.has(role) || !VALID_PLATFORMS.has(platform)) {
+      throw new PairingError(400, "Valid role and platform are required.");
+    }
     const ref = this.db.collection("users").doc(uid).collection("devices").doc(deviceId);
-    await ref.set(
-      {
-        deviceName,
-        role,
-        platform,
-        fcmToken,
-        updatedAt: new Date().toISOString()
-      },
-      { merge: true }
-    );
+    const snap = await ref.get();
+    const existing = snap.exists ? snap.data() : null;
+    const keepRevoked = existing?.revoked === true && explicitRestore !== true;
+    const payload = {
+      deviceName,
+      role,
+      platform,
+      fcmToken: fcmToken ?? existing?.fcmToken ?? null,
+      revoked: keepRevoked,
+      updatedAt: new Date().toISOString()
+    };
+    if (keepRevoked && existing?.revokedAtMs) {
+      payload.revokedAtMs = existing.revokedAtMs;
+    }
+    if (Array.isArray(allowedControllerIds)) {
+      payload.allowedControllerIds = allowedControllerIds;
+    }
+    if (Array.isArray(revokedControllerIds)) {
+      payload.revokedControllerIds = revokedControllerIds;
+    }
+    await ref.set(payload, { merge: true });
+    return { uid, deviceId, ...existing, ...payload };
   }
 
   async getDevice({ uid, deviceId }) {
@@ -173,6 +284,16 @@ export class FirestorePairingStore {
   }
 
   async createCode({ uid, deviceId, deviceName, role, ttlSeconds }) {
+    if (role && role !== "managed") {
+      throw new PairingError(403, "Only managed devices can generate pairing codes.");
+    }
+    const existing = await this.getDevice({ uid, deviceId });
+    if (existing?.revoked === true) {
+      throw new PairingError(403, "Device access has been revoked.");
+    }
+    if (existing && existing.role !== "managed") {
+      throw new PairingError(403, "Only managed devices can generate pairing codes.");
+    }
     const code = generatePairingCode(8);
     const now = Date.now();
     const expiresAtMs = now + ttlSeconds * 1000;
@@ -238,13 +359,34 @@ export class FirestorePairingStore {
   }
 
   async canRelay({ uid, fromDeviceId, toDeviceId, peerUid }) {
-    if (peerUid && uid === peerUid) {
+    if (!fromDeviceId || !toDeviceId || fromDeviceId === toDeviceId) {
+      return false;
+    }
+    const targetUid = peerUid || uid;
+    const [fromDevice, toDevice] = await Promise.all([
+      this.getDevice({ uid, deviceId: fromDeviceId }),
+      this.getDevice({ uid: targetUid, deviceId: toDeviceId })
+    ]);
+
+    if (!fromDevice || !toDevice) return false;
+    if (fromDevice.revoked === true || toDevice.revoked === true) return false;
+    if (!areRolesCompatible(fromDevice.role, toDevice.role)) return false;
+
+    const managedDevice = fromDevice.role === "managed" ? fromDevice : toDevice;
+    const controllerDeviceId = fromDevice.role === "controller" ? fromDeviceId : toDeviceId;
+    if (!isControllerAllowedByManaged(managedDevice, controllerDeviceId)) {
+      return false;
+    }
+
+    if (uid === targetUid) {
       return true;
     }
+
     const forwardSnap = await this.db
       .collection("pairingGrants")
       .where("controllerUid", "==", uid)
       .where("controllerDeviceId", "==", fromDeviceId)
+      .where("ownerUid", "==", targetUid)
       .where("managedDeviceId", "==", toDeviceId)
       .where("active", "==", true)
       .limit(1)
@@ -256,6 +398,7 @@ export class FirestorePairingStore {
       .collection("pairingGrants")
       .where("ownerUid", "==", uid)
       .where("managedDeviceId", "==", fromDeviceId)
+      .where("controllerUid", "==", targetUid)
       .where("controllerDeviceId", "==", toDeviceId)
       .where("active", "==", true)
       .limit(1)
@@ -266,6 +409,7 @@ export class FirestorePairingStore {
 
   async revokeDevice({ uid, targetDeviceId }) {
     let revokedCount = 0;
+    const now = Date.now();
     const queries = [
       this.db
         .collection("pairingGrants")
@@ -294,9 +438,15 @@ export class FirestorePairingStore {
       for (const doc of snap.docs) {
         if (seen.has(doc.id)) continue;
         seen.add(doc.id);
-        batch.update(doc.ref, { active: false, revokedAtMs: Date.now() });
+        batch.update(doc.ref, { active: false, revokedAtMs: now });
         revokedCount++;
       }
+    }
+    const ownedRef = this.db.collection("users").doc(uid).collection("devices").doc(targetDeviceId);
+    const ownedSnap = await ownedRef.get();
+    if (ownedSnap.exists && ownedSnap.data()?.revoked !== true) {
+      batch.update(ownedRef, { revoked: true, revokedAtMs: now });
+      revokedCount++;
     }
     if (revokedCount > 0) {
       await batch.commit();

@@ -101,7 +101,15 @@ class LocalServerService : Service() {
             nearbyManager = NearbyDiscoveryManager(this).also { it.registerServer(PORT) }
             ServerState.setRunning(running = true, url = url, pin = activePin)
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            super.onTimeout(startId, fgsType)
+        }
+        ServerState.setRunning(running = false)
+        stopSelf(startId)
     }
 
     override fun onDestroy() {

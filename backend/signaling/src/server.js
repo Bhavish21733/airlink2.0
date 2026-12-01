@@ -1,10 +1,11 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { WebSocketServer } from "ws";
 import { buildIceConfig } from "./turnCredentials.js";
 import { SlidingWindowLimiter } from "./rateLimiter.js";
-import { PairingError } from "./pairingService.js";
+import { PairingError, areRolesCompatible } from "./pairingService.js";
 
 const RELAYABLE_TYPES = new Set([
   "session-request",
@@ -56,6 +57,8 @@ export function createSignalingServer({
 
   // Active authenticated sockets keyed by deviceId
   const sessions = new Map();
+  // Explicit authorized signaling sessions keyed by `${controllerDeviceId}=>${managedDeviceId}`
+  const peerSessions = new Map();
   // Active peer links: deviceId -> Set<peerDeviceId> so disconnects trigger peer-offline alerts
   const activePeers = new Map();
 
@@ -112,6 +115,43 @@ export function createSignalingServer({
           nowMs: nowFn()
         });
         sendJson(res, 200, iceConfig);
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/devices/register") {
+        const body = await readJsonBody(req);
+        const deviceId = sanitizeId(body.deviceId);
+        const role = VALID_ROLES.has(body.role) ? body.role : null;
+        const platform = VALID_CLIENT_TYPES.has(body.platform) ? body.platform : null;
+        if (!deviceId || !role || !platform) {
+          sendJson(res, 400, { error: "Valid deviceId, role, and platform are required." });
+          return;
+        }
+        const registered = await pairingStore.registerDevice({
+          uid: user.uid,
+          deviceId,
+          deviceName: String(body.deviceName || "Device").slice(0, 64),
+          role,
+          platform,
+          fcmToken: typeof body.fcmToken === "string" ? body.fcmToken.slice(0, 512) : null,
+          allowedControllerIds: Array.isArray(body.allowedControllerIds)
+            ? body.allowedControllerIds.map(sanitizeId).filter(Boolean)
+            : null,
+          revokedControllerIds: Array.isArray(body.revokedControllerIds)
+            ? body.revokedControllerIds.map(sanitizeId).filter(Boolean)
+            : null,
+          explicitRestore: body.explicitRestore === true
+        });
+        const liveSocket = sessions.get(deviceId);
+        if (
+          liveSocket &&
+          liveSocket.uid === user.uid &&
+          (registered?.revoked === true || liveSocket.role !== role || liveSocket.clientType !== platform)
+        ) {
+          terminatePeerSessionsForDevice(peerSessions, activePeers, deviceId, sessions, "peer-offline");
+          liveSocket.ws.close(4409, "Device registration updated");
+        }
+        sendJson(res, 200, { ok: true, device: registered });
         return;
       }
 
@@ -173,6 +213,7 @@ export function createSignalingServer({
           return;
         }
         const result = await pairingStore.revokeDevice({ uid: user.uid, targetDeviceId });
+        terminatePeerSessionsForDevice(peerSessions, activePeers, targetDeviceId, sessions, "session-revoked");
         const targetSession = sessions.get(targetDeviceId);
         if (targetSession) {
           sendWs(targetSession.ws, {
@@ -205,6 +246,19 @@ export function createSignalingServer({
         const fromDeviceId = sanitizeId(body.fromDeviceId);
         if (!targetDeviceId || !fromDeviceId) {
           sendJson(res, 400, { error: "targetDeviceId and fromDeviceId are required." });
+          return;
+        }
+        const canWake = await pairingStore.canRelay({
+          uid: user.uid,
+          fromDeviceId,
+          toDeviceId: targetDeviceId,
+          peerUid: user.uid
+        });
+        if (!canWake) {
+          sendJson(res, 403, {
+            sent: false,
+            error: "Caller device is not an authorized active controller for this managed device."
+          });
           return;
         }
         if (!sendPushWake) {
@@ -322,6 +376,27 @@ export function createSignalingServer({
             return;
           }
 
+          const registered = await pairingStore.getDevice({ uid: verifiedUser.uid, deviceId });
+          if (!registered) {
+            sendWs(ws, { type: "error", code: 4403, error: "Device is not registered under this account." });
+            ws.close(4403, "Unregistered device");
+            return;
+          }
+          if (registered.revoked === true) {
+            sendWs(ws, { type: "error", code: 4403, error: "Device access has been revoked." });
+            ws.close(4403, "Device revoked");
+            return;
+          }
+          if (registered.role !== role || registered.platform !== clientType) {
+            sendWs(ws, {
+              type: "error",
+              code: 4403,
+              error: "Role or clientType conflicts with registered device."
+            });
+            ws.close(4403, "Conflicting device claim");
+            return;
+          }
+
           clearTimeout(authTimer);
           const existing = sessions.get(deviceId);
           if (existing && existing.uid !== verifiedUser.uid) {
@@ -338,7 +413,7 @@ export function createSignalingServer({
             deviceId,
             clientType,
             role,
-            deviceName: String(msg.deviceName || deviceId).slice(0, 64),
+            deviceName: String(msg.deviceName || registered.deviceName || deviceId).slice(0, 64),
             ws
           };
           sessions.set(deviceId, session);
@@ -429,22 +504,122 @@ export function createSignalingServer({
       });
 
       if (!allowed) {
+        removePeerSessionBetween(peerSessions, session.deviceId, toDeviceId);
+        unlinkPeers(activePeers, session.deviceId, toDeviceId);
         sendWs(ws, { type: "error", code: 4403, error: "Forbidden target device." });
         return;
       }
 
-      trackPeerLink(activePeers, session.deviceId, toDeviceId);
-      sendWs(targetSession.ws, {
+      if (!areRolesCompatible(session.role, targetSession.role)) {
+        sendWs(ws, { type: "error", code: 4403, error: "Incompatible device roles for signaling." });
+        return;
+      }
+
+      const now = nowFn();
+      let outboundSessionId = typeof msg.sessionId === "string" ? msg.sessionId.trim() : "";
+
+      if (msg.type === "session-request") {
+        if (session.role !== "controller" || targetSession.role !== "managed") {
+          sendWs(ws, {
+            type: "error",
+            code: 4403,
+            error: "Only a controller device may request a session with a managed device."
+          });
+          return;
+        }
+        const key = pairKey(session.deviceId, toDeviceId);
+        const peerSession = {
+          sessionId: crypto.randomUUID(),
+          uid: session.uid,
+          controllerDeviceId: session.deviceId,
+          managedDeviceId: toDeviceId,
+          state: "pending",
+          authorized: false,
+          createdAtMs: now,
+          acceptedAtMs: null,
+          expiresAtMs: now + config.sessionPendingTtlMs
+        };
+        peerSessions.set(key, peerSession);
+        outboundSessionId = peerSession.sessionId;
+      } else if (msg.type === "session-accept" || msg.type === "session-reject") {
+        if (session.role !== "managed" || targetSession.role !== "controller") {
+          sendWs(ws, {
+            type: "error",
+            code: 4403,
+            error: "Only a managed device may accept or reject a controller session request."
+          });
+          return;
+        }
+        const key = pairKey(toDeviceId, session.deviceId);
+        const peerSession = peerSessions.get(key);
+        const sessionMismatch =
+          msg.sessionId && peerSession && String(msg.sessionId) !== peerSession.sessionId;
+        if (!peerSession || peerSession.state !== "pending" || now >= peerSession.expiresAtMs || sessionMismatch) {
+          if (peerSession && now >= peerSession.expiresAtMs) peerSessions.delete(key);
+          sendWs(ws, {
+            type: "error",
+            code: 4403,
+            error: "No matching pending session request to respond to."
+          });
+          return;
+        }
+        outboundSessionId = peerSession.sessionId;
+        if (msg.type === "session-accept") {
+          peerSession.state = "active";
+          peerSession.authorized = true;
+          peerSession.acceptedAtMs = now;
+          peerSession.expiresAtMs = now + config.sessionMaxDurationMs;
+          trackPeerLink(activePeers, session.deviceId, toDeviceId);
+        } else {
+          peerSession.state = "closed";
+          peerSessions.delete(key);
+          unlinkPeers(activePeers, session.deviceId, toDeviceId);
+        }
+      } else if (msg.type === "bye") {
+        const match = findPeerSessionEntry(peerSessions, session.deviceId, toDeviceId);
+        if (match) {
+          outboundSessionId = outboundSessionId || match.session.sessionId;
+          peerSessions.delete(match.key);
+        }
+        unlinkPeers(activePeers, session.deviceId, toDeviceId);
+      } else {
+        // offer, answer, ice-candidate, ice-restart require an active authorized session
+        const match = findPeerSessionEntry(peerSessions, session.deviceId, toDeviceId);
+        const peerSession = match?.session;
+        const sessionMismatch =
+          msg.sessionId && peerSession && String(msg.sessionId) !== peerSession.sessionId;
+        if (
+          !peerSession ||
+          peerSession.state !== "active" ||
+          peerSession.authorized !== true ||
+          now >= peerSession.expiresAtMs ||
+          sessionMismatch
+        ) {
+          if (match && now >= peerSession.expiresAtMs) {
+            peerSessions.delete(match.key);
+            unlinkPeers(activePeers, session.deviceId, toDeviceId);
+          }
+          sendWs(ws, {
+            type: "error",
+            code: 4403,
+            error: "WebRTC SDP/ICE requires an active authorized session."
+          });
+          return;
+        }
+        outboundSessionId = peerSession.sessionId;
+      }
+
+      const payloadToRelay = {
         ...msg,
         fromDeviceId: session.deviceId,
         fromClientType: session.clientType,
         fromRole: session.role,
         fromUid: session.uid
-      });
-
-      if (msg.type === "bye") {
-        unlinkPeers(activePeers, session.deviceId, toDeviceId);
+      };
+      if (outboundSessionId) {
+        payloadToRelay.sessionId = outboundSessionId;
       }
+      sendWs(targetSession.ws, payloadToRelay);
     });
 
     ws.on("close", () => {
@@ -453,6 +628,7 @@ export function createSignalingServer({
       const current = sessions.get(session.deviceId);
       if (current && current.ws === ws) {
         sessions.delete(session.deviceId);
+        removePeerSessionsForDevice(peerSessions, session.deviceId);
         const linked = activePeers.get(session.deviceId);
         if (linked) {
           for (const peerId of linked) {
@@ -497,6 +673,50 @@ export function createSignalingServer({
       await new Promise((resolve) => server.close(resolve));
     }
   };
+}
+
+function pairKey(controllerDeviceId, managedDeviceId) {
+  return `${controllerDeviceId}=>${managedDeviceId}`;
+}
+
+function findPeerSessionEntry(peerSessions, aId, bId) {
+  const k1 = pairKey(aId, bId);
+  if (peerSessions.has(k1)) return { key: k1, session: peerSessions.get(k1) };
+  const k2 = pairKey(bId, aId);
+  if (peerSessions.has(k2)) return { key: k2, session: peerSessions.get(k2) };
+  return null;
+}
+
+function removePeerSessionBetween(peerSessions, aId, bId) {
+  peerSessions.delete(pairKey(aId, bId));
+  peerSessions.delete(pairKey(bId, aId));
+}
+
+function removePeerSessionsForDevice(peerSessions, deviceId) {
+  for (const [key, ps] of peerSessions.entries()) {
+    if (ps.controllerDeviceId === deviceId || ps.managedDeviceId === deviceId) {
+      peerSessions.delete(key);
+    }
+  }
+}
+
+function terminatePeerSessionsForDevice(peerSessions, activePeers, deviceId, sessions, noticeType) {
+  for (const [key, ps] of peerSessions.entries()) {
+    if (ps.controllerDeviceId === deviceId || ps.managedDeviceId === deviceId) {
+      const peerId = ps.controllerDeviceId === deviceId ? ps.managedDeviceId : ps.controllerDeviceId;
+      const peer = sessions.get(peerId);
+      if (peer) {
+        sendWs(peer.ws, {
+          type: noticeType,
+          deviceId,
+          sessionId: ps.sessionId,
+          reason: noticeType === "session-revoked" ? "Access revoked by account owner." : "Peer unavailable."
+        });
+      }
+      unlinkPeers(activePeers, deviceId, peerId);
+      peerSessions.delete(key);
+    }
+  }
 }
 
 function trackPeerLink(map, a, b) {

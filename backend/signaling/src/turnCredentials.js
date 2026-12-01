@@ -45,9 +45,18 @@ export function buildIceConfig({
     });
   }
 
+  const turnMode =
+    turnUrls.length > 0 && turnSharedSecret
+      ? "ephemeral-hmac"
+      : staticTurnUrls.length > 0 && staticTurnUsername && staticTurnCredential
+        ? "static"
+        : "stun-only";
+
   return {
     iceServers,
     ttlSeconds,
-    expiresAt: new Date(expiresAtSec * 1000).toISOString()
+    expiresAt: new Date(expiresAtSec * 1000).toISOString(),
+    turnConfigured: turnMode !== "stun-only",
+    turnMode
   };
 }

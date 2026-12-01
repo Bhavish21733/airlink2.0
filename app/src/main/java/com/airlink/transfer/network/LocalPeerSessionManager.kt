@@ -175,6 +175,10 @@ object LocalPeerSessionManager {
             _state.update { it.copy(errorMessage = "Enter device address and 4-digit PIN.") }
             return
         }
+        if (!com.airlink.transfer.remote.security.NetworkTransportPolicy.isSecureRemoteUrl(cleanBase)) {
+            _state.update { it.copy(errorMessage = "Local connection URL must be a LAN address (192.168.x.x / 10.x.x.x) or https://.") }
+            return
+        }
         scope.launch {
             _state.update { it.copy(statusMessage = "Connecting to $cleanBase...", errorMessage = "") }
             val req = authedGet("$cleanBase/api/status", cleanPin)

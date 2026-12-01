@@ -2,7 +2,7 @@ name: Build AirLink Android Variants & Audit Manifests
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'audit/*' ]
   workflow_dispatch:
 
 permissions:
@@ -17,6 +17,8 @@ jobs:
       FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID || 'the-super-pro' }}
       FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID || '1:296505274330:android:a49f017a8f02dc166b5ae3' }}
       FIREBASE_WEB_API_KEY: ${{ secrets.FIREBASE_WEB_API_KEY }}
+      AIRLINK_VERSION_NAME: ${{ github.ref == 'refs/heads/main' && '' || '1.0.28' }}
+      ARTIFACT_PREFIX: ${{ github.ref == 'refs/heads/main' && 'AirLink' || format('AirLink-v1.0.28-run{0}', github.run_number) }}
 
     steps:
       - name: Checkout repository
@@ -47,11 +49,25 @@ jobs:
           path: /tmp/airlink-sideload-ks
           key: airlink-sideload-test-ks-v1
 
-      - name: Run Unit Tests & Build Play + Sideload Debug Variants
+      - name: Set up Node.js & Run Backend Signaling / Security Tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify Backend Signaling Auth & Web Client Syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd backend/signaling
+          npm ci --omit=dev
+          node --test test/signaling.test.js
+          node --check ../../remote-web/remote.js
+
+      - name: Run Unit Tests, Lint & Build Play + Sideload Debug Variants
         shell: bash
         run: |
           set -o pipefail
-          if ! gradle testSideloadDebugUnitTest testPlayDebugUnitTest assembleSideloadDebug assemblePlayDebug assemblePlayRelease bundlePlayRelease --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
+          if ! gradle testSideloadDebugUnitTest testPlayDebugUnitTest lintPlayRelease lintSideloadRelease assembleSideloadDebug assemblePlayDebug assemblePlayRelease bundlePlayRelease --no-daemon --console=plain 2>&1 | tee gradle_build.log; then
             gradle lintPlayRelease --no-daemon --console=plain > lint_play.log 2>&1 || true
             python3 - <<'PY'
           import pathlib
@@ -232,6 +248,22 @@ jobs:
               print("::error title=PlayAuditFailed::NotificationSyncService missing from play APK")
               sys.exit(1)
 
+          # Verify backup exclusion and absence of global manifest usesCleartextTraffic="true" in merged manifests
+          for label, mpath in [
+              ("playRelease", "manifest_audit/play_release_merged_AndroidManifest.xml"),
+              ("sideloadRelease", "manifest_audit/sideload_release_merged_AndroidManifest.xml"),
+          ]:
+              mtxt = pathlib.Path(mpath).read_text(errors="replace")
+              if 'android:allowBackup="true"' in mtxt:
+                  print(f"::error title=BackupAuditFailed::android:allowBackup=\"true\" found in {label}")
+                  sys.exit(1)
+              if 'android:usesCleartextTraffic="true"' in mtxt:
+                  print(f"::error title=CleartextAuditFailed::Global usesCleartextTraffic=\"true\" found in {label}")
+                  sys.exit(1)
+              if '@xml/network_security_config' not in mtxt:
+                  print(f"::error title=NetworkSecAuditFailed::Missing networkSecurityConfig in {label}")
+                  sys.exit(1)
+
           summary = "\n".join([
               f"sideload_release_apk_sha256={sha256(sideload_rel)} size={pathlib.Path(sideload_rel).stat().st_size}",
               f"sideload_debug_apk_sha256={sha256(sideload_dbg)} size={pathlib.Path(sideload_dbg).stat().st_size}",
@@ -249,32 +281,39 @@ jobs:
       - name: Upload Sideload Release APK (Recommended for WhatsApp / Direct Install)
         uses: actions/upload-artifact@v4
         with:
-          name: AirLink-sideload-release-apk
+          name: ${{ env.ARTIFACT_PREFIX }}-sideload-release-apk
           path: app/build/outputs/apk/sideload/release/app-sideload-release.apk
 
       - name: Upload Sideload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: AirLink-sideload-debug-apk
+          name: ${{ env.ARTIFACT_PREFIX }}-sideload-debug-apk
           path: app/build/outputs/apk/sideload/debug/app-sideload-debug.apk
 
       - name: Upload Full Play Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: AirLink-play-debug-apk
+          name: ${{ env.ARTIFACT_PREFIX }}-play-debug-apk
           path: app/build/outputs/apk/play/debug/app-play-debug.apk
 
       - name: Upload Play Release AAB
         uses: actions/upload-artifact@v4
         with:
-          name: AirLink-play-release-aab
+          name: ${{ env.ARTIFACT_PREFIX }}-play-release-aab
           path: app/build/outputs/bundle/playRelease/app-play-release.aab
 
       - name: Upload Manifest Audit Reports
         uses: actions/upload-artifact@v4
         with:
-          name: AirLink-manifest-audit
+          name: ${{ env.ARTIFACT_PREFIX }}-manifest-audit
           path: manifest_audit/
+
+      - name: Upload JUnit Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}-junit-reports
+          path: app/build/test-results/
 
       - name: Publish Latest Sideload Release (For In-App Auto-Updater)
         if: github.ref == 'refs/heads/main'

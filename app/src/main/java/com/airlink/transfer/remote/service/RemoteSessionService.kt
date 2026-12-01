@@ -1,5 +1,6 @@
 package com.airlink.transfer.remote.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.net.ConnectivityManager
@@ -36,10 +38,14 @@ import com.airlink.transfer.remote.model.PendingConsentPrompt
 import com.airlink.transfer.remote.model.RemoteDeviceRecord
 import com.airlink.transfer.remote.model.RemotePhase
 import com.airlink.transfer.remote.model.RemoteRole
+import com.airlink.transfer.remote.model.ScreenCaptureMode
 import com.airlink.transfer.remote.rtc.CameraTorchHelper
 import com.airlink.transfer.remote.rtc.RemoteProtocol
+import com.airlink.transfer.remote.rtc.WebRtcEglProvider
 import com.airlink.transfer.remote.rtc.WebRtcPeerManager
 import com.airlink.transfer.remote.security.AuditLogStore
+import com.airlink.transfer.remote.security.ChildAuthorizationPolicy
+import com.airlink.transfer.remote.security.ChildAuthorizationStore
 import com.airlink.transfer.remote.signaling.SignalingClient
 import com.airlink.transfer.service.NotificationSyncService
 import kotlinx.coroutines.CoroutineScope
@@ -66,6 +72,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     private lateinit var registryRepo: DeviceRegistryRepository
     private lateinit var privacyPrefs: NotificationPrivacyPrefs
     private lateinit var auditStore: AuditLogStore
+    private lateinit var childAuthStore: ChildAuthorizationStore
 
     private var signalingClient: SignalingClient? = null
     private var rtcManager: WebRtcPeerManager? = null
@@ -79,6 +86,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     private var currentIceConfig: IceConfigBundle? = null
     private var currentRole: RemoteRole = RemoteRole.MANAGED
     private var targetPeerId: String = ""
+    @Volatile
+    private var activeSignalingSessionId: String = ""
     private var pendingConnectDeviceId: String? = null
     private var isInitiatorRole: Boolean = false
     private var pendingCameraFront: Boolean = false
@@ -94,8 +103,19 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         registryRepo = DeviceRegistryRepository(applicationContext, authRepo)
         privacyPrefs = NotificationPrivacyPrefs(applicationContext)
         auditStore = AuditLogStore(applicationContext)
+        childAuthStore = ChildAuthorizationStore(applicationContext)
 
-        ServerState.updateRemote { it.copy(auditLogs = auditStore.loadAll()) }
+        // Never carry stale armed screen-capture state across process recreation.
+        RemoteScreenShareService.clearArmedPrefs(applicationContext)
+        val initialChildAuth = childAuthStore.load()
+
+        ServerState.updateRemote {
+            it.copy(
+                auditLogs = auditStore.loadAll(),
+                childAuth = initialChildAuth,
+                remoteAccessAllowed = !initialChildAuth.remoteAccessPaused
+            )
+        }
 
         rtcManager = WebRtcPeerManager(applicationContext, this)
         fileCoordinator = RemoteProtocol.FileTransferCoordinator(
@@ -111,7 +131,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 ServerState.updateRemote { it.copy(statusMessage = "Saved $name ($bytes bytes)") }
             }
         )
-        remoteEglContext = rtcManager?.eglBase?.eglBaseContext
+        remoteEglContext = WebRtcEglProvider.eglContext
         observeLiveNotifications()
         registerNetworkRecovery()
     }
@@ -133,22 +153,41 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("standby_opted_in", false)
+                    .apply()
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_START_STANDBY, null -> {
                 val notification = buildStandbyNotification("Standby online for remote access")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                } catch (ex: Exception) {
+                    val detail = "Android prevented starting background dataSync service: ${ex.message}"
+                    auditStore.record("STANDBY_FGS_BLOCKED", detail)
+                    showForegroundActionNotification(
+                        "Tap to Start AirLink Standby",
+                        "Open AirLink directly to resume live standby connection."
                     )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                    ServerState.updateRemote {
+                        it.copy(isStandbyActive = false, pendingActionMessage = detail)
+                    }
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
 
                 val remotePrefs = getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
+                remotePrefs.edit().putBoolean("standby_opted_in", true).apply()
                 val savedRole = if (remotePrefs.getString("device_role", null) == RemoteRole.MANAGED.wireValue) {
                     RemoteRole.MANAGED
                 } else {
@@ -175,7 +214,29 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 startSignaling(savedWss, currentRole)
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            super.onTimeout(startId, fgsType)
+        }
+        val detail = "Android ended background dataSync service after reaching its foreground service time limit (type=$fgsType)."
+        auditStore.record("FGS_TIMEOUT", detail)
+        showForegroundActionNotification(
+            "AirLink Standby Paused by Android",
+            "Android time-limited background sync. Tap to reopen AirLink."
+        )
+        disconnectPeerSession()
+        signalingClient?.disconnect()
+        ServerState.updateRemote {
+            it.copy(
+                isStandbyActive = false,
+                phase = RemotePhase.IDLE,
+                pendingActionMessage = detail
+            )
+        }
+        stopSelf(startId)
     }
 
     private fun startSignaling(wssUrl: String, role: RemoteRole) {
@@ -201,21 +262,25 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             it.copy(
                 isStandbyActive = true,
                 phase = RemotePhase.AUTHENTICATING,
-                errorMessage = ""
+                errorMessage = "",
+                pendingActionMessage = ""
             )
         }
 
-        scope.launch(Dispatchers.IO) {
-            registryRepo.registerCurrentDevice(role)
-        }
-
         signalingClient?.disconnect()
-        signalingClient = SignalingClient(
+        val client = SignalingClient(
             scope = scope,
             tokenProvider = { force -> authRepo.getIdToken(force) },
             deviceId = authRepo.getOrCreateDeviceId(),
             listener = this
-        ).also { it.connect(wssUrl, role) }
+        )
+        signalingClient = client
+        scope.launch {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                registryRepo.registerCurrentDevice(role)
+            }
+            client.connect(wssUrl, role)
+        }
     }
 
     fun initiateRemoteConnection(peerDeviceId: String) {
@@ -263,6 +328,17 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         when (prompt.requestType) {
             "session" -> {
                 if (accepted) {
+                    val childAuth = childAuthStore.load()
+                    val decision = ChildAuthorizationPolicy.evaluateSessionRequest(childAuth, prompt.fromDeviceId)
+                    if (!decision.allowed) {
+                        signalingClient?.sendJson(JSONObject().apply {
+                            put("type", "session-reject")
+                            put("toDeviceId", prompt.fromDeviceId)
+                            if (activeSignalingSessionId.isNotBlank()) put("sessionId", activeSignalingSessionId)
+                            put("reason", decision.reason)
+                        })
+                        return
+                    }
                     targetPeerId = prompt.fromDeviceId
                     isInitiatorRole = false
                     val ice = currentIceConfig
@@ -270,18 +346,21 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                         rtcManager?.startPeerConnection(
                             iceServers = ice.iceServers,
                             iceTransportMode = ServerState.state.value.remote.iceTransportMode,
-                            isInitiator = false
+                            isInitiator = false,
+                            polite = true
                         )
                     }
                     signalingClient?.sendJson(JSONObject().apply {
                         put("type", "session-accept")
                         put("toDeviceId", prompt.fromDeviceId)
+                        if (activeSignalingSessionId.isNotBlank()) put("sessionId", activeSignalingSessionId)
                     })
                     auditStore.record("SESSION_ACCEPTED", "Accepted ${prompt.fromDeviceId} (${prompt.fromClientType})")
                     ServerState.updateRemote {
                         it.copy(
                             phase = RemotePhase.NEGOTIATING_WEBRTC,
                             connectedPeerId = prompt.fromDeviceId,
+                            pendingActionMessage = "",
                             statusMessage = "Accepted connection from ${prompt.fromDeviceId}"
                         )
                     }
@@ -291,11 +370,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                     signalingClient?.sendJson(JSONObject().apply {
                         put("type", "session-reject")
                         put("toDeviceId", prompt.fromDeviceId)
+                        if (activeSignalingSessionId.isNotBlank()) put("sessionId", activeSignalingSessionId)
                     })
                 }
             }
             "screen_view" -> {
-                if (accepted) {
+                if (accepted && !childAuthStore.load().remoteAccessPaused && childAuthStore.load().allowScreenSharing) {
                     auditStore.record("SCREEN_VIEW_APPROVED", "Controller ${prompt.fromDeviceId}")
                     onScreenShareConsentApproved?.invoke()
                 } else {
@@ -309,23 +389,37 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             }
             "camera_view" -> {
                 if (accepted) {
-                    if (!isAppInForeground) {
-                        reportCameraRejected(
-                            "App must stay open in foreground to start camera under Android while-in-use restrictions."
-                        )
+                    val hasCamPerm = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+                    val hasMicPerm = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    val decision = ChildAuthorizationPolicy.evaluateCameraRequest(
+                        config = childAuthStore.load(),
+                        frontCamera = pendingCameraFront,
+                        includeAudio = pendingCameraAudio,
+                        hasCameraPermission = hasCamPerm,
+                        hasMicPermission = hasMicPerm,
+                        isForegroundEligible = isAppInForeground || RemoteCameraService.isRunning
+                    )
+                    if (!decision.allowed) {
+                        reportCameraRejected(decision.reason)
                         return
                     }
                     auditStore.record("CAMERA_VIEW_APPROVED", "Front=$pendingCameraFront Audio=$pendingCameraAudio")
                     val starter = onCameraConsentApproved
-                    if (starter != null) {
+                    if (starter != null && isAppInForeground) {
                         starter(pendingCameraFront, pendingCameraAudio, pendingCameraResolution)
                     } else {
-                        val svcIntent = Intent(applicationContext, RemoteCameraService::class.java).apply {
-                            putExtra(RemoteCameraService.EXTRA_FRONT, pendingCameraFront)
-                            putExtra(RemoteCameraService.EXTRA_AUDIO, pendingCameraAudio)
-                            putExtra(RemoteCameraService.EXTRA_RESOLUTION, pendingCameraResolution)
+                        try {
+                            val svcIntent = Intent(applicationContext, RemoteCameraService::class.java).apply {
+                                putExtra(RemoteCameraService.EXTRA_FRONT, pendingCameraFront)
+                                putExtra(RemoteCameraService.EXTRA_AUDIO, pendingCameraAudio)
+                                putExtra(RemoteCameraService.EXTRA_RESOLUTION, pendingCameraResolution)
+                            }
+                            ContextCompat.startForegroundService(applicationContext, svcIntent)
+                        } catch (ex: Exception) {
+                            reportCameraRejected("Android blocked camera start (${ex.message}).")
                         }
-                        ContextCompat.startForegroundService(applicationContext, svcIntent)
                     }
                 } else {
                     auditStore.record("CAMERA_VIEW_DECLINED", "Controller ${prompt.fromDeviceId}")
@@ -359,18 +453,21 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
 
     fun disconnectPeerSession() {
         connectionTimeoutJob?.cancel()
-        stopService(Intent(applicationContext, RemoteScreenShareService::class.java))
+        // Mode A stops on session end; Mode B keeps single VirtualDisplay alive until disabled/revoked/destroyed
+        RemoteScreenShareService.stopIfStandardMode(applicationContext)
         stopService(Intent(applicationContext, RemoteCameraService::class.java))
         if (targetPeerId.isNotBlank()) {
             signalingClient?.sendJson(JSONObject().apply {
                 put("type", "bye")
                 put("toDeviceId", targetPeerId)
+                if (activeSignalingSessionId.isNotBlank()) put("sessionId", activeSignalingSessionId)
             })
             auditStore.record("SESSION_ENDED", "Ended session with $targetPeerId")
         }
         rtcManager?.closePeerConnection()
         remoteVideoTrackFlow.value = null
         targetPeerId = ""
+        activeSignalingSessionId = ""
         ServerState.updateRemote {
             it.copy(
                 phase = if (it.isStandbyActive) RemotePhase.SIGNALING_ONLINE else RemotePhase.IDLE,
@@ -440,12 +537,18 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     }
 
     // SignalingClient.Listener callbacks
+    override fun onHeartbeat(timestampMs: Long) {
+        ServerState.updateRemote { it.copy(lastHeartbeatAtMs = timestampMs) }
+    }
+
     override fun onAuthenticated(iceConfig: IceConfigBundle) {
         currentIceConfig = iceConfig
         ServerState.updateRemote {
             it.copy(
                 phase = RemotePhase.SIGNALING_ONLINE,
                 isStandbyActive = true,
+                isTurnConfigured = iceConfig.turnConfigured,
+                turnMode = iceConfig.turnMode,
                 errorMessage = "",
                 statusMessage = "Online as ${if (currentRole == RemoteRole.MANAGED) "Child Phone" else "Parent Phone"}"
             )
@@ -487,40 +590,48 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     override fun onSignalingMessage(type: String, payload: JSONObject) {
         val fromId = payload.optString("fromDeviceId")
         val fromClient = payload.optString("fromClientType", "unknown")
+        val incomingSessionId = payload.optString("sessionId", "")
         when (type) {
             "session-request" -> {
                 if (ServerState.state.value.remote.role == RemoteRole.CONTROLLER) {
                     signalingClient?.sendJson(JSONObject().apply {
                         put("type", "session-reject")
                         put("toDeviceId", fromId)
+                        if (incomingSessionId.isNotBlank()) put("sessionId", incomingSessionId)
                     })
                     auditStore.record("SESSION_REJECTED_ROLE", "Controller device ignores incoming session requests")
                     return
                 }
-                if (!ServerState.state.value.remote.remoteAccessAllowed) {
+                val childAuth = childAuthStore.load()
+                val sessionDecision = ChildAuthorizationPolicy.evaluateSessionRequest(childAuth, fromId)
+                if (!sessionDecision.allowed) {
                     signalingClient?.sendJson(JSONObject().apply {
                         put("type", "session-reject")
                         put("toDeviceId", fromId)
+                        if (incomingSessionId.isNotBlank()) put("sessionId", incomingSessionId)
+                        put("reason", sessionDecision.reason)
                     })
-                    auditStore.record("SESSION_BLOCKED", "Remote access disabled in Security settings")
+                    auditStore.record("SESSION_BLOCKED", sessionDecision.reason)
                     return
                 }
-                // Auto-accept authorized same-account / linked controller without repeated Allow/Decline popups
                 targetPeerId = fromId
+                activeSignalingSessionId = incomingSessionId
                 isInitiatorRole = false
                 val ice = currentIceConfig
                 if (ice != null) {
                     rtcManager?.startPeerConnection(
                         iceServers = ice.iceServers,
                         iceTransportMode = ServerState.state.value.remote.iceTransportMode,
-                        isInitiator = false
+                        isInitiator = false,
+                        polite = true
                     )
                 }
                 signalingClient?.sendJson(JSONObject().apply {
                     put("type", "session-accept")
                     put("toDeviceId", fromId)
+                    if (incomingSessionId.isNotBlank()) put("sessionId", incomingSessionId)
                 })
-                auditStore.record("SESSION_ACCEPTED", "Auto-accepted $fromId ($fromClient)")
+                auditStore.record("SESSION_ACCEPTED", "Accepted authorized controller $fromId ($fromClient)")
                 ServerState.updateRemote {
                     it.copy(
                         pendingConsent = null,
@@ -534,30 +645,52 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             "session-accept" -> {
                 val ice = currentIceConfig ?: return
                 targetPeerId = fromId
+                activeSignalingSessionId = incomingSessionId
                 rtcManager?.startPeerConnection(
                     iceServers = ice.iceServers,
                     iceTransportMode = ServerState.state.value.remote.iceTransportMode,
-                    isInitiator = true
+                    isInitiator = true,
+                    polite = false
                 )
             }
             "session-reject" -> {
                 connectionTimeoutJob?.cancel()
+                activeSignalingSessionId = ""
+                val reason = payload.optString("reason", "Session declined or disabled on remote device.")
                 ServerState.updateRemote {
                     it.copy(
                         phase = RemotePhase.SIGNALING_ONLINE,
                         connectedPeerId = "",
-                        errorMessage = "Session declined or disabled on remote device."
+                        errorMessage = reason
                     )
                 }
             }
             "offer" -> {
+                if (incomingSessionId.isNotBlank() && activeSignalingSessionId.isNotBlank() &&
+                    incomingSessionId != activeSignalingSessionId
+                ) {
+                    return
+                }
+                if (incomingSessionId.isNotBlank() && activeSignalingSessionId.isBlank()) {
+                    activeSignalingSessionId = incomingSessionId
+                }
                 targetPeerId = fromId
                 rtcManager?.handleRemoteOffer(payload.optString("sdp"))
             }
             "answer" -> {
+                if (incomingSessionId.isNotBlank() && activeSignalingSessionId.isNotBlank() &&
+                    incomingSessionId != activeSignalingSessionId
+                ) {
+                    return
+                }
                 rtcManager?.handleRemoteAnswer(payload.optString("sdp"))
             }
             "ice-candidate" -> {
+                if (incomingSessionId.isNotBlank() && activeSignalingSessionId.isNotBlank() &&
+                    incomingSessionId != activeSignalingSessionId
+                ) {
+                    return
+                }
                 val cand = payload.optJSONObject("candidate") ?: return
                 rtcManager?.addIceCandidate(
                     cand.optString("sdpMid"),
@@ -602,6 +735,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         signalingClient?.sendJson(JSONObject().apply {
             put("type", "ice-candidate")
             put("toDeviceId", targetPeerId)
+            if (activeSignalingSessionId.isNotBlank()) put("sessionId", activeSignalingSessionId)
             put("candidate", JSONObject().apply {
                 put("sdpMid", candidate.sdpMid)
                 put("sdpMLineIndex", candidate.sdpMLineIndex)
@@ -616,6 +750,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         signalingClient?.sendJson(JSONObject().apply {
             put("type", type)
             put("toDeviceId", targetPeerId)
+            if (activeSignalingSessionId.isNotBlank()) put("sessionId", activeSignalingSessionId)
             put("sdp", sdp.description)
         })
     }
@@ -725,24 +860,65 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 sendControlCommand("list_files", mapOf("category" to ServerState.state.value.remote.activeFileCategory))
             }
 
-            // Screen viewing (uses 1-time armed projection automatically without re-prompting!)
+            // Screen viewing (Mode A single-session prompt OR Mode B owner-enabled persistent single VirtualDisplay)
             "request_screen_view" -> {
-                val armedProj = RemoteScreenShareService.activeProjection
-                if (armedProj != null) {
-                    auditStore.record("SCREEN_VIEW_AUTO", "Using 1-time armed projection for $targetPeerId")
-                    attachMediaProjectionForRemoteView(armedProj)
-                } else if (isAppInForeground) {
-                    auditStore.record("SCREEN_VIEW_APPROVED", "Launching 1-time screen prompt for $targetPeerId")
-                    onScreenShareConsentApproved?.invoke()
-                } else {
-                    showForegroundActionNotification(
-                        "Enable Screen Mirror Once",
-                        "Open AirLink Child Setup -> Enable One-Time Screen Mirroring."
-                    )
+                val childAuth = childAuthStore.load()
+                val screenDecision = ChildAuthorizationPolicy.evaluateScreenShareRequest(
+                    config = childAuth,
+                    captureReady = RemoteScreenShareService.isCaptureReady()
+                )
+                if (screenDecision.allowed) {
+                    val modeLabel = RemoteScreenShareService.currentMode()?.label ?: "Active"
+                    auditStore.record("SCREEN_VIEW_STARTED", "Attached WebRTC to existing single VirtualDisplay ($modeLabel)")
+                    val ok = rtcManager?.startScreenShareFromProjection(RemoteScreenShareService.activeProjection) == true
+                    if (ok) {
+                        sendControlJson(JSONObject().apply {
+                            put("op", "screen_view_status")
+                            put("active", true)
+                            put("mode", RemoteScreenShareService.currentMode()?.wireValue ?: "standard")
+                        })
+                        ServerState.updateRemote {
+                            it.copy(
+                                isRemoteScreenActive = true,
+                                isScreenMirrorArmed = true,
+                                isRemoteCameraActive = false,
+                                pendingConsent = null,
+                                errorMessage = ""
+                            )
+                        }
+                    } else {
+                        sendControlJson(JSONObject().apply {
+                            put("op", "screen_view_status")
+                            put("active", false)
+                            put("reason", "Screen capture session is no longer active; child owner must re-authorize.")
+                        })
+                    }
+                } else if (!screenDecision.requireForegroundPrompt) {
+                    auditStore.record("SCREEN_VIEW_DENIED", screenDecision.reason)
                     sendControlJson(JSONObject().apply {
                         put("op", "screen_view_status")
                         put("active", false)
-                        put("reason", "Open AirLink on Child phone -> tap 'Screen Mirror Guard' once to allow background screen view.")
+                        put("reason", screenDecision.reason)
+                    })
+                } else if (isAppInForeground) {
+                    auditStore.record("SCREEN_VIEW_PROMPT", "Launching official Android screen-capture consent for $targetPeerId")
+                    onScreenShareConsentApproved?.invoke()
+                } else {
+                    auditStore.record("SCREEN_VIEW_PENDING", screenDecision.reason)
+                    showForegroundActionNotification(
+                        "Screen Share Requested",
+                        "Tap to open AirLink and allow Screen Sharing (Standard or Continuous Mode)."
+                    )
+                    ServerState.updateRemote {
+                        it.copy(
+                            pendingConsent = PendingConsentPrompt(targetPeerId, "controller", "screen_view"),
+                            pendingActionMessage = screenDecision.reason
+                        )
+                    }
+                    sendControlJson(JSONObject().apply {
+                        put("op", "screen_view_status")
+                        put("active", false)
+                        put("reason", screenDecision.reason)
                     })
                 }
             }
@@ -756,8 +932,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 rtcManager?.updateScreenResolutionOrBitrate(maxEdge, fps, bps)
             }
             "stop_screen_view" -> {
-                // Only stop the VirtualDisplay track — keep RemoteScreenShareService projection armed!
-                rtcManager?.stopScreenShareTrack()
+                // Mode A stops service/projection cleanly; Mode B keeps single VirtualDisplay armed!
+                rtcManager?.stopScreenShareTrack(endRemoteView = true)
                 ServerState.updateRemote { it.copy(isRemoteScreenActive = false) }
                 sendControlJson(JSONObject().apply {
                     put("op", "screen_view_status")
@@ -775,35 +951,68 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 }
             }
 
-            // Authorized Remote Camera (explicit consent + while-in-use Android compliance)
+            // Authorized Remote Camera (explicit owner consent + Android 14-16 while-in-use FGS eligibility)
             "request_camera_view" -> {
                 pendingCameraFront = json.optBoolean("front", false)
                 pendingCameraAudio = json.optBoolean("includeAudio", false)
                 pendingCameraResolution = json.optString("resolution", "720p")
 
-                val canStartBg = isAppInForeground || android.provider.Settings.canDrawOverlays(applicationContext)
-                if (!canStartBg) {
-                    showForegroundActionNotification(
-                        "Remote Camera Request",
-                        "Allow 'Background Camera/Mic (Overlay)' in Permissions or open AirLink to start camera."
-                    )
-                    reportCameraRejected(
-                        "Child phone needs 'Display over other apps' (Permissions -> Background Camera/Mic) or AirLink open."
-                    )
+                val childAuth = childAuthStore.load()
+                val hasCamPerm = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+                val hasMicPerm = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                // SYSTEM_ALERT_WINDOW never authorizes background camera/mic FGS on Android 14-16.
+                val foregroundEligible = isAppInForeground || RemoteCameraService.isRunning
+                val decision = ChildAuthorizationPolicy.evaluateCameraRequest(
+                    config = childAuth,
+                    frontCamera = pendingCameraFront,
+                    includeAudio = pendingCameraAudio,
+                    hasCameraPermission = hasCamPerm,
+                    hasMicPermission = hasMicPerm,
+                    isForegroundEligible = foregroundEligible
+                )
+                if (!decision.allowed) {
+                    auditStore.record("CAMERA_VIEW_DENIED", decision.reason)
+                    if (decision.requireForegroundPrompt) {
+                        showForegroundActionNotification(
+                            "Remote Camera Requested",
+                            decision.reason
+                        )
+                        ServerState.updateRemote {
+                            it.copy(
+                                pendingActionMessage = decision.reason,
+                                pendingConsent = PendingConsentPrompt(
+                                    fromDeviceId = targetPeerId,
+                                    fromClientType = "controller",
+                                    requestType = "camera_view",
+                                    extraDetail = if (pendingCameraFront) "Front Camera" else "Rear Camera"
+                                )
+                            )
+                        }
+                    }
+                    reportCameraRejected(decision.reason)
                     return
                 }
 
-                auditStore.record("CAMERA_VIEW_APPROVED", "Auto-started Front=$pendingCameraFront Audio=$pendingCameraAudio")
+                auditStore.record("CAMERA_VIEW_APPROVED", "Started Front=$pendingCameraFront Audio=$pendingCameraAudio")
                 val starter = onCameraConsentApproved
-                if (starter != null) {
+                if (starter != null && isAppInForeground) {
                     starter(pendingCameraFront, pendingCameraAudio, pendingCameraResolution)
                 } else {
-                    val svcIntent = Intent(applicationContext, RemoteCameraService::class.java).apply {
-                        putExtra(RemoteCameraService.EXTRA_FRONT, pendingCameraFront)
-                        putExtra(RemoteCameraService.EXTRA_AUDIO, pendingCameraAudio)
-                        putExtra(RemoteCameraService.EXTRA_RESOLUTION, pendingCameraResolution)
+                    try {
+                        val svcIntent = Intent(applicationContext, RemoteCameraService::class.java).apply {
+                            putExtra(RemoteCameraService.EXTRA_FRONT, pendingCameraFront)
+                            putExtra(RemoteCameraService.EXTRA_AUDIO, pendingCameraAudio)
+                            putExtra(RemoteCameraService.EXTRA_RESOLUTION, pendingCameraResolution)
+                        }
+                        ContextCompat.startForegroundService(applicationContext, svcIntent)
+                    } catch (ex: Exception) {
+                        val msg = "Android restricted background camera FGS launch; open AirLink on child device (${ex.message})."
+                        auditStore.record("CAMERA_FGS_BLOCKED", msg)
+                        showForegroundActionNotification("Open AirLink to Start Camera", msg)
+                        reportCameraRejected(msg)
                     }
-                    ContextCompat.startForegroundService(applicationContext, svcIntent)
                 }
             }
             "switch_camera" -> {
@@ -843,19 +1052,37 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 ServerState.updateRemote { it.copy(isRemoteCameraActive = false, isCameraAudioEnabled = false, isTorchOn = false) }
             }
             "request_audio_view" -> {
-                val canStartBg = isAppInForeground || android.provider.Settings.canDrawOverlays(applicationContext)
-                if (!canStartBg) {
-                    reportAudioRejected(
-                        "Child phone needs 'Display over other apps' (Background Camera/Mic permission) or AirLink open."
-                    )
+                val childAuth = childAuthStore.load()
+                val hasMicPerm = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                val foregroundEligible = isAppInForeground || RemoteCameraService.isRunning
+                val decision = ChildAuthorizationPolicy.evaluateAudioOnlyRequest(
+                    config = childAuth,
+                    hasMicPermission = hasMicPerm,
+                    isForegroundEligible = foregroundEligible
+                )
+                if (!decision.allowed) {
+                    auditStore.record("AUDIO_VIEW_DENIED", decision.reason)
+                    if (decision.requireForegroundPrompt) {
+                        showForegroundActionNotification("Remote Microphone Requested", decision.reason)
+                        ServerState.updateRemote { it.copy(pendingActionMessage = decision.reason) }
+                    }
+                    reportAudioRejected(decision.reason)
                     return
                 }
-                ContextCompat.startForegroundService(
-                    applicationContext,
-                    Intent(applicationContext, RemoteCameraService::class.java).apply {
-                        action = RemoteCameraService.ACTION_START_AUDIO_ONLY
-                    }
-                )
+                try {
+                    ContextCompat.startForegroundService(
+                        applicationContext,
+                        Intent(applicationContext, RemoteCameraService::class.java).apply {
+                            action = RemoteCameraService.ACTION_START_AUDIO_ONLY
+                        }
+                    )
+                } catch (ex: Exception) {
+                    val msg = "Android restricted background microphone start; open AirLink on child device (${ex.message})."
+                    auditStore.record("AUDIO_FGS_BLOCKED", msg)
+                    showForegroundActionNotification("Open AirLink to Start Microphone", msg)
+                    reportAudioRejected(msg)
+                }
             }
             "stop_audio_view" -> {
                 stopService(Intent(applicationContext, RemoteCameraService::class.java))
@@ -869,6 +1096,10 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             }
             "toggle_camera_audio" -> {
                 val desired = json.optBoolean("enabled", false)
+                if (desired && !childAuthStore.load().allowOneWayMic) {
+                    reportAudioRejected("One-way microphone is disabled on the child device.")
+                    return
+                }
                 val ok = rtcManager?.setAudioEnabled(desired) == true
                 ServerState.updateRemote { it.copy(isCameraAudioEnabled = desired && ok) }
                 sendControlJson(JSONObject().apply {
@@ -1010,7 +1241,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         connectionTimeoutJob?.cancel()
         iceRestartJob?.cancel()
         notifJob?.cancel()
-        stopService(Intent(applicationContext, RemoteScreenShareService::class.java))
+        RemoteScreenShareService.stopAll(applicationContext)
         stopService(Intent(applicationContext, RemoteCameraService::class.java))
         signalingClient?.disconnect()
         fileCoordinator?.closeAll()
@@ -1116,13 +1347,40 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         var onScreenShareConsentApproved: (() -> Unit)? = null
         var onCameraConsentApproved: ((Boolean, Boolean, String) -> Unit)? = null
 
+        fun onScreenShareServiceStarted(continuousMode: Boolean) {
+            val svc = activeInstance ?: return
+            if (!continuousMode) {
+                attachMediaProjectionForRemoteView(RemoteScreenShareService.activeProjection ?: return)
+            } else {
+                ServerState.updateRemote {
+                    it.copy(
+                        isScreenMirrorArmed = true,
+                        screenCaptureMode = ScreenCaptureMode.CONTINUOUS,
+                        pendingConsent = null,
+                        statusMessage = "Continuous Screen Sharing enabled (1 VirtualDisplay active)."
+                    )
+                }
+            }
+        }
+
         fun attachMediaProjectionForRemoteView(projection: MediaProjection) {
-            activeInstance?.rtcManager?.startScreenShareFromProjection(projection)
-            activeInstance?.sendControlJson(JSONObject().apply {
-                put("op", "screen_view_status")
-                put("active", true)
-            })
-            ServerState.updateRemote { it.copy(isRemoteScreenActive = true, isScreenMirrorArmed = true, isRemoteCameraActive = false, errorMessage = "") }
+            val ok = activeInstance?.rtcManager?.startScreenShareFromProjection(projection) == true
+            if (ok) {
+                activeInstance?.sendControlJson(JSONObject().apply {
+                    put("op", "screen_view_status")
+                    put("active", true)
+                    put("mode", RemoteScreenShareService.currentMode()?.wireValue ?: "standard")
+                })
+                ServerState.updateRemote {
+                    it.copy(
+                        isRemoteScreenActive = true,
+                        isScreenMirrorArmed = true,
+                        isRemoteCameraActive = false,
+                        pendingConsent = null,
+                        errorMessage = ""
+                    )
+                }
+            }
         }
 
         fun attachMediaProjectionForRemoteView(data: Intent) {
@@ -1135,7 +1393,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         }
 
         fun stopRemoteScreenShare() {
-            activeInstance?.rtcManager?.stopScreenShareTrack()
+            activeInstance?.rtcManager?.stopScreenShareTrack(endRemoteView = true)
             ServerState.updateRemote { it.copy(isRemoteScreenActive = false) }
             activeInstance?.sendControlJson(JSONObject().apply {
                 put("op", "screen_view_status")

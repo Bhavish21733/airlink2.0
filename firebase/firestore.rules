@@ -22,7 +22,10 @@ service cloud.firestore {
         && request.resource.data.keys().hasAll(['deviceName', 'role', 'platform', 'updatedAt'])
         && request.resource.data.role in ['controller', 'managed']
         && request.resource.data.platform in ['android', 'web']
-        && request.resource.data.size() <= 16;
+        && (!('revoked' in request.resource.data) || request.resource.data.revoked is bool)
+        && (!('allowedControllerIds' in request.resource.data) || request.resource.data.allowedControllerIds is list)
+        && (!('revokedControllerIds' in request.resource.data) || request.resource.data.revokedControllerIds is list)
+        && request.resource.data.size() <= 24;
 
       allow delete: if isOwner(uid);
     }

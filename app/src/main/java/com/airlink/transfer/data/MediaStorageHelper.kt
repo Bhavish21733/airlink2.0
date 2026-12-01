@@ -58,40 +58,43 @@ object MediaStorageHelper {
         val resolvedMime = mimeType ?: "application/octet-stream"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                    put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
-                    put(
-                        MediaStore.Downloads.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER_NAME"
-                    )
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val resolver = context.contentResolver
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    var total = 0L
-                    resolver.openOutputStream(uri)?.use { out ->
-                        total = input.copyTo(out)
-                    }
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER_NAME"
+                )
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = runCatching { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) }.getOrNull()
+            if (uri != null) {
+                try {
+                    val outStream = resolver.openOutputStream(uri)
+                        ?: throw java.io.IOException("Failed to open MediaStore output stream")
+                    val total = outStream.use { out -> input.copyTo(out) }
                     values.clear()
                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
                     return total
+                } catch (err: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw err
                 }
-            } catch (_: Exception) {
-                // Fallback to app-specific AirLink folder below
             }
         }
 
         val dir = getFallbackFolder(context)
         val target = uniqueFile(dir, safeName)
-        var total = 0L
-        target.outputStream().buffered().use { out ->
-            total = input.copyTo(out)
+        return try {
+            target.outputStream().buffered().use { out ->
+                input.copyTo(out)
+            }
+        } catch (err: Throwable) {
+            runCatching { if (target.exists()) target.delete() }
+            throw err
         }
-        return total
     }
 
     fun listAirLinkFiles(context: Context): List<StoredFileItem> {

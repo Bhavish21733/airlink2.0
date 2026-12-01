@@ -13,6 +13,21 @@ enum class RemoteRole(val wireValue: String) {
     CONTROLLER("controller")
 }
 
+enum class ScreenCaptureMode(val wireValue: String, val label: String) {
+    STANDARD("standard", "Mode A — Standard (Per-Session)"),
+    CONTINUOUS("continuous", "Mode B — Continuous (Owner-Enabled)")
+}
+
+data class ChildAuthorizationConfig(
+    val allowRearCamera: Boolean = true,
+    val allowFrontCamera: Boolean = true,
+    val allowOneWayMic: Boolean = true,
+    val allowScreenSharing: Boolean = true,
+    val allowedControllerIds: List<String> = emptyList(),
+    val restrictToAllowedControllers: Boolean = false,
+    val remoteAccessPaused: Boolean = false
+)
+
 enum class IceTransportMode(val label: String) {
     AUTO_ALL("Auto (P2P + TURN)"),
     FORCE_RELAY("Force TURN Relay")
@@ -100,6 +115,12 @@ data class RemoteUiState(
     val connectedPeerId: String = "",
     val isRemoteScreenActive: Boolean = false,
     val isScreenMirrorArmed: Boolean = false,
+    val screenCaptureMode: ScreenCaptureMode = ScreenCaptureMode.STANDARD,
+    val isTurnConfigured: Boolean = false,
+    val turnMode: String = "stun-only",
+    val lastHeartbeatAtMs: Long = 0L,
+    val childAuth: ChildAuthorizationConfig = ChildAuthorizationConfig(),
+    val pendingActionMessage: String = "",
     val isRemoteCameraActive: Boolean = false,
     val isRemoteAudioOnlyActive: Boolean = false,
     val isCameraFront: Boolean = false,
@@ -125,7 +146,9 @@ data class RemoteUiState(
 data class IceConfigBundle(
     val iceServers: List<PeerConnection.IceServer>,
     val ttlSeconds: Int,
-    val expiresAt: String
+    val expiresAt: String,
+    val turnConfigured: Boolean = false,
+    val turnMode: String = "stun-only"
 )
 
 /**

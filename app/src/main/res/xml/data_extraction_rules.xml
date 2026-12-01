@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="airlink_remote_prefs.xml" />
+        <exclude domain="sharedpref" path="airlink_firebase_config.xml" />
+        <exclude domain="sharedpref" path="airlink_audit_log.xml" />
+        <exclude domain="sharedpref" path="airlink_saved_local_devices.xml" />
+        <exclude domain="sharedpref" path="airlink_notif_privacy.xml" />
+        <exclude domain="sharedpref" path="com.google.firebase.auth.api.Store.xml" />
+        <exclude domain="sharedpref" path="com.google.gms.appid.xml" />
+        <exclude domain="database" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="airlink_remote_prefs.xml" />
+        <exclude domain="sharedpref" path="airlink_firebase_config.xml" />
+        <exclude domain="sharedpref" path="airlink_audit_log.xml" />
+        <exclude domain="sharedpref" path="airlink_saved_local_devices.xml" />
+        <exclude domain="sharedpref" path="airlink_notif_privacy.xml" />
+        <exclude domain="sharedpref" path="com.google.firebase.auth.api.Store.xml" />
+        <exclude domain="sharedpref" path="com.google.gms.appid.xml" />
+        <exclude domain="database" path="." />
+    </device-transfer>
+</data-extraction-rules>
