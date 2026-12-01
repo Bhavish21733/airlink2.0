@@ -2,6 +2,7 @@ package com.airlink.transfer.remote.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
@@ -66,6 +67,7 @@ import com.airlink.transfer.remote.model.RemoteDeviceSelector
 import com.airlink.transfer.remote.model.RemoteFileSummary
 import com.airlink.transfer.remote.model.RemotePhase
 import com.airlink.transfer.remote.model.RemoteRole
+import com.airlink.transfer.remote.security.DiagnosticLogFormatter
 import com.airlink.transfer.remote.service.RemoteCameraService
 import com.airlink.transfer.remote.service.RemoteScreenShareService
 import com.airlink.transfer.remote.service.RemoteSessionService
@@ -416,6 +418,13 @@ fun RemoteScreen(
                 }
 
                 Text("Status: ${remote.phase.label}", fontWeight = FontWeight.Medium)
+                Text(
+                    "TURN Relay: " + if (remote.isTurnConfigured) "Configured (${remote.turnMode})" else "STUN-only (strict NAT/4G may need coturn)",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (remote.connectionStageDetail.isNotBlank()) {
+                    Text(remote.connectionStageDetail, style = MaterialTheme.typography.bodySmall)
+                }
                 if (remote.activeIceCandidateType.isNotBlank()) {
                     Text("Active ICE Path: ${remote.activeIceCandidateType}", style = MaterialTheme.typography.bodySmall)
                 }
@@ -424,6 +433,22 @@ fun RemoteScreen(
                 }
                 if (remote.errorMessage.isNotBlank()) {
                     Text(remote.errorMessage, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val summary = DiagnosticLogFormatter.buildSummary(
+                            versionName = BuildConfig.VERSION_NAME,
+                            flavor = BuildConfig.FLAVOR,
+                            sdkInt = Build.VERSION.SDK_INT,
+                            state = remote,
+                            auditLogs = remote.auditLogs
+                        )
+                        ClipboardHelper.setClipboardText(context, summary)
+                        Toast.makeText(context, "Copied redacted diagnostics", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Copy Redacted Diagnostics")
                 }
 
                 Button(
@@ -586,7 +611,7 @@ fun RemoteScreen(
                             ) {
                                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
-                                        "${dev.deviceName} · ${RemoteDeviceSelector.formatLastSeenLabel(dev.lastSeenAtMs, dev.isOnline)}",
+                                        "${dev.deviceName} · ${RemoteDeviceSelector.formatReachabilityBadge(dev.reachabilityState, dev.lastSeenAtMs)}",
                                         fontWeight = FontWeight.Medium
                                     )
                                     Text("${dev.deviceId} · ${dev.platform}", style = MaterialTheme.typography.bodySmall)

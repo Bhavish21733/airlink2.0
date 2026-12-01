@@ -1,11 +1,25 @@
-# AirLink 2.0 — Architecture Hardening & Audit Report (`v1.0.28`)
+# AirLink 2.0 — Reliability & Architecture Hardening Report (`v1.0.29`)
 
-**Working Branch:** `audit/hardening-v1.0.28`  
+**Working Branch:** `audit/reliability-v1.0.29`  
+**Prior Hardening Branch:** `audit/hardening-v1.0.28` (`376f50bf96210d5bd40944661e3013112e8c0234`, CI Run #35 passed)  
 **Preserved Baseline (`main` untouched):** Commit `61fa188825366436023520270c8e375125c77f93` (`v1.0.27`, Build `#27`)
 
 ---
 
-## 1. CI Failure Root Cause & Resolution (Runs #28–#33)
+## 0. Reliability Milestone Root Causes & Fixes (`v1.0.29`)
+
+| Area | Root Cause Found in Source | Implemented Fix (`audit/reliability-v1.0.29`) |
+| :--- | :--- | :--- |
+| **P0 — False `"Peer went offline"` while `"Last seen just now"`** | `server.js` returned `{ type: "peer-offline", deviceId }` immediately on `session-request` miss (`!sessions.get(toDeviceId)`), and `RemoteSessionService.onPeerOffline()` unconditionally tore down the session and set `"Peer went offline."` even while FCM wake was in flight or ICE temporarily dipped; `server.js` lacked `lastHeartbeatAtMs`/`presenceEpoch` and `peer-online` push events; `initiateRemoteConnection` allowed duplicate competing requests. | Added `DeviceReachabilityState` (`ONLINE`, `CONNECTING`, `CONNECTED`, `RECONNECTING`, `OFFLINE`, `LAST_SEEN`), `DeviceReachabilityTracker`, `lastHeartbeatAtMs` + `presenceEpoch` on backend sessions, `reason: "target_not_connected"` vs `"socket_closed"` / `"heartbeat_timeout"`, superseded-socket guard preventing false `peer-offline`, opted-in `peer-online` push, and ICE `DISCONNECTED` -> `RECONNECTING` grace instead of `OFFLINE`. |
+| **P0 — `25s` Connection Timeout & Cold-Start Drops** | `RemoteSessionService.startSessionTimeoutWatchdog()` used a fixed `delay(25_000L)`, and `DeviceRegistryRepository` used `connectTimeout(12s)`/`readTimeout(20s)` which timed out during Render Free tier cold starts (30–50s) + FCM wake + ICE gathering. | Replaced fixed `25s` timer with stage-aware watchdog (`wakeTimeoutMs = 55s`, `negotiationTimeoutMs = 35s` reset on SDP/ICE progress, `reconnectGraceMs = 25s`), periodic wake retry when `peer-online` arrives, and raised HTTP client timeouts (`connectTimeout(25s)`, `readTimeout(50s)`). |
+| **P0 — Background Availability & Recovery** | Continuous background socket only checked initial `standby_opted_in` without periodic WorkManager token sync, and lacked clear `"Online / Reconnecting / Connected"` notification/checklist state. | Enqueued 15-minute `StandbySyncWorker` periodic sync alongside `BootCompletedReceiver` + `NetworkCallback` + `Permissions`/`ReliabilityDialog` OEM checklists (`Xiaomi`/`Samsung`/`OPPO`/`Vivo`). |
+| **P0 — Notification Sync Failures** | `ControllerAlertsPanel` checked **Parent's** `NotificationSyncService.isSupported()` instead of Child's capability (hiding notifications whenever Parent ran Sideload APK); `NotificationSyncService` lacked `onListenerConnected`/`onListenerDisconnected`/`requestRebind` and dropped events whenever WebRTC was offline. | Created bounded deduplicating `NotificationOutbox` flushed on `onDataChannelsReady()`, added `onListenerConnected`/`onListenerDisconnected` + `requestRebind` + `BigText`/summary/ongoing filtering, carried `notificationSyncSupported`/`Enabled`/`ListenerConnected` in `device_status`, and added Child toggle + live Rebind UI. |
+| **P0 — One-Way Microphone & Parent Audio Routing** | **Critical FGS bug:** `RemoteSessionService` checked `RemoteCameraService.isRunning` for both Camera and Mic (letting an active `MICROPHONE` FGS trigger illegal background `CAMERA` start -> `SecurityException`). `onAddTrack` ignored remote `AudioTrack`, leaving audio unrouted/earpiece. Closing audio killed Standby instead of downgrading. | Split `hasCameraFgs` and `hasMicrophoneFgs`; added explicit owner-started **Remote Audio Standby** (`ACTION_START_AUDIO_STANDBY`, `FOREGROUND_SERVICE_TYPE_MICROPHONE`, zero audio capture until `request_audio_view`, downgraded cleanly on `stop_audio_view`); added `RemoteAudioRouter` (Speakerphone default, Earpiece/Bluetooth switching, Mute, clean release) + `onRemoteAudioTrack`. |
+| **P0/P1 — Repeated Permissions & Camera/Screen Resilience** | `MainActivity.onCreate()` prompted every launch; clicking Camera/Mic requested both together; `PermissionsDialog` hardcoded `"Allow"` for Photos & Media; `startCameraTrack` lacked hardware-busy `try/catch`. | Added `PermissionPromptPlanner` + once-only startup prompt + per-permission missing requests + App Settings escalation on permanent denial + `"While using the app"` vs `"Only this time"` guidance + wrapped `capturer.initialize`/`startCapture` + redacted `DiagnosticLogFormatter`. |
+
+---
+
+## 1. Prior CI History (`v1.0.28`, Runs #28–#35)
 
 1. **Runs #28–#30 Compile Issues -> Fixed:** Resolved missing companion method/context reference (`a55e7c4`) and removed accidental `org.json:json:20240303` unit-test dependency (`642e1d8`) by implementing pure-Kotlin JSON control serialization (`RemoteProtocol.buildJsonFields`).
 2. **Run #31 Manifest Permission Markers -> Fixed (`fc403d1`):** Added scoped `tools:ignore` strictly on `tools:node="remove"` entries in `app/src/sideload/AndroidManifest.xml` so Play Protect removal markers never mask real permissions.

@@ -29,3 +29,9 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         value: "*"
+      - key: HEARTBEAT_INTERVAL_MS
+        value: "25000"
+      - key: HEARTBEAT_TIMEOUT_MS
+        value: "70000"
+      - key: PRESENCE_GRACE_MS
+        value: "15000"

@@ -36,8 +36,18 @@ class SignalingClient(
     interface Listener {
         fun onAuthenticated(iceConfig: IceConfigBundle)
         fun onOnlinePeers(peers: List<OnlinePeerInfo>)
+        fun onPeerOnline(peer: OnlinePeerInfo) {}
         fun onSignalingMessage(type: String, payload: JSONObject)
         fun onPeerOffline(peerDeviceId: String)
+        fun onPeerOfflineDetail(
+            peerDeviceId: String,
+            reason: String,
+            sessionId: String?,
+            presenceEpoch: Long,
+            lastHeartbeatAtMs: Long
+        ) {
+            onPeerOffline(peerDeviceId)
+        }
         fun onReconnecting(attempt: Int, reason: String)
         fun onError(message: String)
         fun onDisconnected()
@@ -45,8 +55,9 @@ class SignalingClient(
     }
 
     private val client = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -142,6 +153,7 @@ class SignalingClient(
                             put("clientType", "android")
                             put("role", activeRole.wireValue)
                             put("deviceName", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                            put("supportsPresenceEvents", true)
                         }.toString()
                     )
                 }
@@ -231,7 +243,10 @@ class SignalingClient(
                                 deviceId = obj.optString("deviceId"),
                                 deviceName = obj.optString("deviceName"),
                                 clientType = obj.optString("clientType"),
-                                role = obj.optString("role")
+                                role = obj.optString("role"),
+                                lastHeartbeatAtMs = obj.optLong("lastHeartbeatAtMs", 0L),
+                                connectedAtMs = obj.optLong("connectedAtMs", 0L),
+                                presenceEpoch = obj.optLong("presenceEpoch", 0L)
                             )
                         )
                     }
@@ -239,8 +254,34 @@ class SignalingClient(
                 listener.onOnlinePeers(peers)
             }
 
+            "peer-online" -> {
+                val peer = OnlinePeerInfo(
+                    deviceId = json.optString("deviceId"),
+                    deviceName = json.optString("deviceName"),
+                    clientType = json.optString("clientType"),
+                    role = json.optString("role"),
+                    lastHeartbeatAtMs = json.optLong("lastHeartbeatAtMs", 0L),
+                    connectedAtMs = json.optLong("connectedAtMs", 0L),
+                    presenceEpoch = json.optLong("presenceEpoch", 0L)
+                )
+                if (peer.deviceId.isNotBlank()) {
+                    listener.onPeerOnline(peer)
+                }
+            }
+
             "peer-offline" -> {
-                listener.onPeerOffline(json.optString("deviceId"))
+                val deviceId = json.optString("deviceId")
+                val reason = json.optString("reason", "")
+                val sid = json.optString("sessionId").takeIf { it.isNotBlank() }
+                val epoch = json.optLong("presenceEpoch", 0L)
+                val lastHb = json.optLong("lastHeartbeatAtMs", 0L)
+                listener.onPeerOfflineDetail(
+                    peerDeviceId = deviceId,
+                    reason = reason,
+                    sessionId = sid,
+                    presenceEpoch = epoch,
+                    lastHeartbeatAtMs = lastHb
+                )
             }
 
             "session-revoked" -> {

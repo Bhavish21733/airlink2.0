@@ -27,8 +27,9 @@ class DeviceRegistryRepository(
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
     private val http = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(50, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
         .build()
 
     private fun firestoreOrNull(): FirebaseFirestore? {

@@ -48,10 +48,15 @@ Every CI run audits merged manifests, APK permissions (`aapt2`), compiled `.dex`
 ## 3. Repository Map
 
 - **Android App UI & State:**
-  - `app/src/main/java/com/airlink/transfer/MainActivity.kt` — Activity permissions, `MediaProjection` arm/view launchers, theme state
-  - `app/src/main/java/com/airlink/transfer/ui/AirLinkApp.kt` — Role selection onboarding, `ChildProtectedSetupScreen`, `ParentDeviceHomeTab`, `ParentConnectTab`, `ParentProfileTab`
-  - `app/src/main/java/com/airlink/transfer/ui/DeviceControllerWorkspace.kt` — Live Camera, Audio, Screen Mirror, Files, Apps, Clipboard, Alerts UI
+  - `app/src/main/java/com/airlink/transfer/MainActivity.kt` — Per-permission launcher, once-only startup grant check, App Settings escalation, `MediaProjection` launchers
+  - `app/src/main/java/com/airlink/transfer/ui/AirLinkApp.kt` — Role selection, `ChildProtectedSetupScreen` (separate perms, Notification Access + Rebind + Toggle, Audio Standby, Mode B Screen), `ParentDeviceHomeTab`, `ReliabilityDialog`, `AdvancedServerDialog` (redacted diagnostics copy)
+  - `app/src/main/java/com/airlink/transfer/ui/DeviceControllerWorkspace.kt` — Live Camera, Audio Output routing (`Speaker`/`Earpiece`/`Headset`/`Mute`), Screen Mirror, Files, Apps, Clipboard, Child-reported Alerts UI
+  - `app/src/main/java/com/airlink/transfer/data/NotificationOutbox.kt` — Bounded duplicate-resistant notification queue flushed on WebRTC DataChannel connect
   - `app/src/main/java/com/airlink/transfer/update/AppUpdateManager.kt` — In-app GitHub Releases updater (with `github.com/releases/latest` rate-limit fallback)
+- **Remote Cloud & WebRTC Layer:**
+  - `app/src/main/java/com/airlink/transfer/remote/model/DeviceReachabilityTracker.kt` — Pure-JVM presence/attempt state machine (`ONLINE`, `CONNECTING`, `CONNECTED`, `RECONNECTING`, `OFFLINE`, `LAST_SEEN`), stage-aware timeouts (`55s` wake / `35s` negotiation / `25s` reconnect), and stale `peer-offline` suppression
+  - `app/src/main/java/com/airlink/transfer/remote/rtc/RemoteAudioRouter.kt` — WebRTC speakerphone/earpiece/Bluetooth routing & teardown
+  - `app/src/main/java/com/airlink/transfer/remote/security/PermissionPromptPlanner.kt` & `DiagnosticLogFormatter.kt` — Runtime permission planner & secret-redacted diagnostic exporter
 - **Remote Cloud & WebRTC Layer:**
   - `app/src/main/java/com/airlink/transfer/remote/auth/FirebaseAuthRepository.kt` — Firebase Auth + `BuildConfig` / runtime `FirebaseOptions` init
   - `app/src/main/java/com/airlink/transfer/remote/firestore/DeviceRegistryRepository.kt` — Firestore device registration (`lastSeenAt`, `revoked`, `allowedControllerIds`), pairing codes, ICE/wake API calls

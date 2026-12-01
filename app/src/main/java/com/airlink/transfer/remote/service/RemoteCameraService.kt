@@ -30,13 +30,49 @@ class RemoteCameraService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == ACTION_STOP) {
+            val wasAudioStandby = isAudioStandbyActive
             markStopped()
-            RemoteSessionService.activeInstance?.sendControlCommand("stop_camera_view")
+            if (wasAudioStandby) {
+                RemoteSessionService.stopRemoteAudioOnly()
+            } else {
+                RemoteSessionService.stopRemoteCamera()
+                RemoteSessionService.stopRemoteAudioOnly()
+            }
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val audioOnly = intent.action == ACTION_START_AUDIO_ONLY
+        if (intent.action == ACTION_DOWNGRADE_TO_AUDIO_STANDBY) {
+            val hasMicPerm = ContextCompat.checkSelfPermission(
+                applicationContext,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasMicPerm) {
+                markStopped()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            val notif = buildNotification(front = false, withAudio = true, audioOnly = true, standbyOnly = true)
+            try {
+                promoteToForeground(notif, audioOnly = true, withAudio = true)
+                isRunning = true
+                hasCameraFgs = false
+                hasMicrophoneFgs = true
+                isAudioStandbyActive = true
+                activeMode = "audio_standby"
+                RemoteSessionService.stopRemoteAudioOnly()
+                ServerState.updateRemote {
+                    it.copy(childAudioStandbyActive = true, isRemoteAudioOnlyActive = false)
+                }
+            } catch (_: Exception) {
+                markStopped()
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+
+        val audioStandbyOnly = intent.action == ACTION_START_AUDIO_STANDBY
+        val audioOnly = intent.action == ACTION_START_AUDIO_ONLY || audioStandbyOnly
         val front = intent.getBooleanExtra(EXTRA_FRONT, false)
         val withAudio = intent.getBooleanExtra(EXTRA_AUDIO, false) || audioOnly
         val resolution = intent.getStringExtra(EXTRA_RESOLUTION) ?: "720p"
@@ -56,12 +92,33 @@ class RemoteCameraService : Service() {
             return START_NOT_STICKY
         }
 
-        val notif = buildNotification(front, withAudio, audioOnly)
+        val notif = buildNotification(front, withAudio, audioOnly, standbyOnly = audioStandbyOnly)
         try {
             promoteToForeground(notif, audioOnly, withAudio)
             isRunning = true
-            activeMode = if (audioOnly) "audio_only" else if (withAudio) "camera_mic" else "camera_only"
-            if (audioOnly) {
+            hasCameraFgs = !audioOnly
+            hasMicrophoneFgs = audioOnly || withAudio
+            if (audioStandbyOnly) {
+                isAudioStandbyActive = true
+            }
+            activeMode = when {
+                audioStandbyOnly -> "audio_standby"
+                audioOnly -> "audio_only"
+                withAudio -> "camera_mic"
+                else -> "camera_only"
+            }
+            if (audioStandbyOnly) {
+                // Owner explicitly armed Microphone Standby while app was visible.
+                // Capture stays off until an authorized remote session sends request_audio_view.
+                ServerState.updateRemote {
+                    it.copy(
+                        childAudioStandbyActive = true,
+                        errorMessage = "",
+                        statusMessage = "Remote Microphone Standby armed (no audio captured until session listens)."
+                    )
+                }
+                RemoteSessionService.activeInstance?.sendDeviceStatusUpdate()
+            } else if (audioOnly) {
                 RemoteSessionService.attachAudioOnlyForRemoteView()
             } else {
                 RemoteSessionService.attachCameraForRemoteView(front, withAudio, resolution)
@@ -76,7 +133,17 @@ class RemoteCameraService : Service() {
                 it.copy(
                     isRemoteCameraActive = false,
                     isRemoteAudioOnlyActive = false,
+                    childAudioStandbyActive = false,
                     errorMessage = "Android blocked camera/microphone service start from current state (${ex.message})."
+                )
+            }
+            if (audioOnly && !audioStandbyOnly) {
+                RemoteSessionService.reportAudioRejected(
+                    "Android restricted microphone service start (${ex.message}). Enable Remote Audio Standby while AirLink is open."
+                )
+            } else if (!audioOnly) {
+                RemoteSessionService.reportCameraRejected(
+                    "Android restricted background Camera start (${ex.message}). Open AirLink on Child to allow."
                 )
             }
             stopSelf()
@@ -112,7 +179,8 @@ class RemoteCameraService : Service() {
             "Android stopped camera/mic foreground service on timeout (type=$fgsType)."
         )
         markStopped()
-        RemoteSessionService.activeInstance?.sendControlCommand("stop_camera_view")
+        RemoteSessionService.stopRemoteCamera()
+        RemoteSessionService.stopRemoteAudioOnly()
         stopSelf(startId)
     }
 
@@ -129,17 +197,26 @@ class RemoteCameraService : Service() {
 
     private fun markStopped() {
         isRunning = false
+        hasCameraFgs = false
+        hasMicrophoneFgs = false
+        isAudioStandbyActive = false
         activeMode = ""
         ServerState.updateRemote {
             it.copy(
                 isRemoteCameraActive = false,
                 isRemoteAudioOnlyActive = false,
+                childAudioStandbyActive = false,
                 isTorchOn = false
             )
         }
     }
 
-    private fun buildNotification(front: Boolean, withAudio: Boolean, audioOnly: Boolean): Notification {
+    private fun buildNotification(
+        front: Boolean,
+        withAudio: Boolean,
+        audioOnly: Boolean,
+        standbyOnly: Boolean = false
+    ): Notification {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -162,6 +239,7 @@ class RemoteCameraService : Service() {
         )
 
         val label = when {
+            standbyOnly -> "Microphone standby armed (zero capture until authorized parent requests Listen). Tap Stop anytime."
             audioOnly -> "Streaming one-way microphone audio to authorized parent. Tap Stop to end."
             front && withAudio -> "Front camera + microphone streaming live. Tap Stop anytime."
             front -> "Front camera video streaming live. Tap Stop anytime."
@@ -169,7 +247,11 @@ class RemoteCameraService : Service() {
             else -> "Rear camera video streaming live. Tap Stop anytime."
         }
 
-        val title = if (audioOnly) "Remote Microphone Active" else "Remote Camera Active"
+        val title = when {
+            standbyOnly -> "Remote Audio Standby Armed"
+            audioOnly -> "Remote Microphone Active"
+            else -> "Remote Camera Active"
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(
@@ -186,7 +268,9 @@ class RemoteCameraService : Service() {
     companion object {
         private const val CHANNEL_ID = "airlink_remote_camera"
         const val NOTIFICATION_ID = 3006
+        const val ACTION_START_AUDIO_STANDBY = "com.airlink.transfer.REMOTE_AUDIO_STANDBY"
         const val ACTION_START_AUDIO_ONLY = "com.airlink.transfer.REMOTE_AUDIO_ONLY"
+        const val ACTION_DOWNGRADE_TO_AUDIO_STANDBY = "com.airlink.transfer.REMOTE_AUDIO_DOWNGRADE_STANDBY"
         const val ACTION_STOP = "com.airlink.transfer.REMOTE_CAMERA_STOP"
         const val EXTRA_FRONT = "front"
         const val EXTRA_AUDIO = "audio"
@@ -194,6 +278,18 @@ class RemoteCameraService : Service() {
 
         @Volatile
         var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var hasCameraFgs: Boolean = false
+            private set
+
+        @Volatile
+        var hasMicrophoneFgs: Boolean = false
+            private set
+
+        @Volatile
+        var isAudioStandbyActive: Boolean = false
             private set
 
         @Volatile

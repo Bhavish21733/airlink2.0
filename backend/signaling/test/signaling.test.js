@@ -1025,3 +1025,177 @@ test("Managed device controller restriction handles unrestricted, empty allowlis
 
   pAllowed.close();
 });
+
+test("Presence events notify opted-in controllers on peer-online, suppress stale offline on socket supersede, and distinguish target_not_connected", async (t) => {
+  const { instance, pairingStore } = makeHarness();
+  const port = await instance.listen(0);
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  t.after(() => instance.close());
+
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "parent-presence",
+    deviceName: "Parent Presence",
+    role: "controller",
+    platform: "android",
+    explicitRestore: true
+  });
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "child-wake",
+    deviceName: "Child Wake",
+    role: "managed",
+    platform: "android",
+    explicitRestore: true
+  });
+
+  const parent = await openWs(wsUrl);
+  parent.send(JSON.stringify({
+    type: "auth",
+    token: "tok-alice",
+    deviceId: "parent-presence",
+    clientType: "android",
+    role: "controller",
+    supportsPresenceEvents: true
+  }));
+  const parentAuth = await parent.nextMessage();
+  assert.equal(parentAuth.type, "auth-ok");
+  assert.ok(parentAuth.presenceEpoch >= 1);
+
+  // Sending session-request while child isn't connected returns target_not_connected
+  parent.send(JSON.stringify({ type: "session-request", toDeviceId: "child-wake" }));
+  const notYet = await parent.nextMessage();
+  assert.equal(notYet.type, "peer-offline");
+  assert.equal(notYet.deviceId, "child-wake");
+  assert.equal(notYet.reason, "target_not_connected");
+
+  // Child connects -> opted-in Parent receives peer-online immediately with epoch & heartbeat
+  let child1 = await openWs(wsUrl);
+  child1.send(JSON.stringify({
+    type: "auth",
+    token: "tok-alice",
+    deviceId: "child-wake",
+    clientType: "android",
+    role: "managed",
+    supportsPresenceEvents: true
+  }));
+  const child1Auth = await child1.nextMessage();
+  assert.equal(child1Auth.type, "auth-ok");
+
+  const onlinePush = await parent.nextMessage();
+  assert.equal(onlinePush.type, "peer-online");
+  assert.equal(onlinePush.deviceId, "child-wake");
+  assert.ok(onlinePush.presenceEpoch >= 1);
+  assert.ok(onlinePush.lastHeartbeatAtMs > 0);
+
+  // Establish active peer session link
+  parent.send(JSON.stringify({ type: "session-request", toDeviceId: "child-wake" }));
+  const req = await child1.nextMessage();
+  assert.equal(req.type, "session-request");
+  child1.send(JSON.stringify({ type: "session-accept", toDeviceId: "parent-presence", sessionId: req.sessionId }));
+  assert.equal((await parent.nextMessage()).type, "session-accept");
+
+  // Child opens a fresh replacement socket (e.g. Wi-Fi -> Cellular switch) without dropping cleanly first
+  const child2 = await openWs(wsUrl);
+  child2.send(JSON.stringify({
+    type: "auth",
+    token: "tok-alice",
+    deviceId: "child-wake",
+    clientType: "android",
+    role: "managed",
+    supportsPresenceEvents: true
+  }));
+  const child2Auth = await child2.nextMessage();
+  assert.equal(child2Auth.type, "auth-ok");
+  assert.ok(child2Auth.presenceEpoch > child1Auth.presenceEpoch);
+
+  // Parent receives updated peer-online with higher epoch, and MUST NOT receive a false peer-offline from superseded child1 close
+  const onlinePush2 = await parent.nextMessage();
+  assert.equal(onlinePush2.type, "peer-online");
+  assert.equal(onlinePush2.presenceEpoch, child2Auth.presenceEpoch);
+
+  // Query online-peers immediately; any stale peer-offline from superseded child1 would appear before online-peers
+  parent.send(JSON.stringify({ type: "list-online-peers" }));
+  const peersAfterSwitch = await parent.nextMessage();
+  assert.equal(peersAfterSwitch.type, "online-peers");
+  assert.equal(peersAfterSwitch.peers.length, 1);
+  assert.equal(peersAfterSwitch.peers[0].presenceEpoch, child2Auth.presenceEpoch);
+
+  // Explicit close of active child2 emits peer-offline with socket_closed reason and epoch
+  child2.close();
+  const offlinePush = await parent.nextMessage();
+  assert.equal(offlinePush.type, "peer-offline");
+  assert.equal(offlinePush.deviceId, "child-wake");
+  assert.equal(offlinePush.reason, "socket_closed");
+  assert.equal(offlinePush.presenceEpoch, child2Auth.presenceEpoch);
+
+  parent.close();
+});
+
+test("Heartbeat timeout terminates unresponsive socket with heartbeat_timeout reason", async (t) => {
+  const config = loadConfig({
+    PORT: "0",
+    NODE_ENV: "test",
+    AUTH_TIMEOUT_MS: "500",
+    HEARTBEAT_INTERVAL_MS: "40",
+    HEARTBEAT_TIMEOUT_MS: "90"
+  });
+  const pairingStore = new InMemoryPairingStore();
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "parent-hb",
+    deviceName: "Parent HB",
+    role: "controller",
+    platform: "android",
+    explicitRestore: true
+  });
+  await pairingStore.registerDevice({
+    uid: "uid-alice",
+    deviceId: "child-hb",
+    deviceName: "Child HB",
+    role: "managed",
+    platform: "android",
+    explicitRestore: true
+  });
+  const instance = createSignalingServer({
+    config,
+    verifyIdToken: async (tok) => TEST_TOKENS[tok],
+    pairingStore
+  });
+  const port = await instance.listen(0);
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  t.after(() => instance.close());
+
+  const parent = await openWs(wsUrl);
+  parent.send(JSON.stringify({
+    type: "auth",
+    token: "tok-alice",
+    deviceId: "parent-hb",
+    clientType: "android",
+    role: "controller",
+    supportsPresenceEvents: true
+  }));
+  assert.equal((await parent.nextMessage()).type, "auth-ok");
+
+  const child = await openWs(wsUrl);
+  child.send(JSON.stringify({
+    type: "auth",
+    token: "tok-alice",
+    deviceId: "child-hb",
+    clientType: "android",
+    role: "managed"
+  }));
+  assert.equal((await child.nextMessage()).type, "auth-ok");
+  assert.equal((await parent.nextMessage()).type, "peer-online");
+
+  // Silence pong responses on child so ws heartbeat expires
+  child.pong = () => {};
+  child._sender.pong = () => {};
+
+  const expiredNotice = await parent.nextMessage(1500);
+  assert.equal(expiredNotice.type, "peer-offline");
+  assert.equal(expiredNotice.deviceId, "child-hb");
+  assert.equal(expiredNotice.reason, "heartbeat_timeout");
+
+  parent.close();
+});

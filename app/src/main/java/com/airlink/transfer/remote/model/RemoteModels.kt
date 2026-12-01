@@ -38,12 +38,21 @@ enum class RemotePhase(val label: String) {
     IDLE("Offline"),
     AUTHENTICATING("Authenticating..."),
     SIGNALING_ONLINE("Online on Signaling"),
-    WAKING_DEVICE("Sending Best-Effort Wake..."),
+    WAKING_DEVICE("Waking Device..."),
     NEGOTIATING_WEBRTC("Negotiating WebRTC..."),
     CONNECTED_P2P("Connected (Direct P2P)"),
     CONNECTED_TURN("Connected (TURN Relay)"),
     RECONNECTING("Reconnecting..."),
     ERROR("Error")
+}
+
+enum class DeviceReachabilityState(val label: String) {
+    ONLINE("Online"),
+    CONNECTING("Connecting..."),
+    CONNECTED("Connected"),
+    RECONNECTING("Reconnecting..."),
+    OFFLINE("Offline"),
+    LAST_SEEN("Last seen")
 }
 
 data class RemoteDeviceRecord(
@@ -54,14 +63,24 @@ data class RemoteDeviceRecord(
     val ownerUid: String,
     val isOnline: Boolean = false,
     val lastSeenAtMs: Long = 0L,
-    val revoked: Boolean = false
+    val revoked: Boolean = false,
+    val reachabilityState: DeviceReachabilityState = when {
+        isOnline -> DeviceReachabilityState.ONLINE
+        lastSeenAtMs > 0L -> DeviceReachabilityState.LAST_SEEN
+        else -> DeviceReachabilityState.OFFLINE
+    },
+    val lastHeartbeatAtMs: Long = 0L,
+    val presenceEpoch: Long = 0L
 )
 
 data class OnlinePeerInfo(
     val deviceId: String,
     val deviceName: String,
     val clientType: String,
-    val role: String
+    val role: String,
+    val lastHeartbeatAtMs: Long = 0L,
+    val connectedAtMs: Long = 0L,
+    val presenceEpoch: Long = 0L
 )
 
 data class RemoteFileSummary(
@@ -112,6 +131,9 @@ data class RemoteUiState(
     val apiBaseUrl: String = "",
     val remoteAccessAllowed: Boolean = true,
     val phase: RemotePhase = RemotePhase.IDLE,
+    val signalingConnected: Boolean = false,
+    val selectedReachabilityState: DeviceReachabilityState = DeviceReachabilityState.OFFLINE,
+    val connectionStageDetail: String = "",
     val isStandbyActive: Boolean = false,
     val iceTransportMode: IceTransportMode = IceTransportMode.AUTO_ALL,
     val activeIceCandidateType: String = "",
@@ -124,6 +146,13 @@ data class RemoteUiState(
     val turnMode: String = "stun-only",
     val lastHeartbeatAtMs: Long = 0L,
     val childAuth: ChildAuthorizationConfig = ChildAuthorizationConfig(),
+    val childNotificationSyncSupported: Boolean? = null,
+    val childNotificationSyncEnabled: Boolean = false,
+    val childNotificationListenerConnected: Boolean = false,
+    val childAudioStandbyActive: Boolean = false,
+    val audioOutputRoute: String = "speaker",
+    val isRemoteAudioMuted: Boolean = false,
+    val batteryOptimizationIgnored: Boolean? = null,
     val pendingActionMessage: String = "",
     val isRemoteCameraActive: Boolean = false,
     val isRemoteAudioOnlyActive: Boolean = false,

@@ -1,6 +1,22 @@
-# AirLink 2.0 — Permissions & Android 14/15/16 Behavior Matrix (`v1.0.28`)
+# AirLink 2.0 — Permissions & Android 14/15/16 Behavior Matrix (`v1.0.29`)
 
-This document describes the exact runtime and foreground-service behavior implemented in `audit/hardening-v1.0.28` across Android API levels (`minSdk = 26`, `targetSdk = 36`). It distinguishes enforced Android OS limits from AirLink owner controls so behavior is completely predictable.
+This document describes the exact runtime and foreground-service behavior implemented in `audit/reliability-v1.0.29` (building on `audit/hardening-v1.0.28`) across Android API levels (`minSdk = 26`, `targetSdk = 36`). It distinguishes enforced Android OS limits from AirLink owner controls so behavior is completely predictable.
+
+---
+
+## 0. `v1.0.29` Permission, Audio Standby & Notification Behavior Upgrades
+
+- **Runtime Prompt Hygiene (`PermissionPromptPlanner` + `MainActivity.kt`):**
+  - Startup permission request (`POST_NOTIFICATIONS` + `READ_MEDIA_*` / `READ_EXTERNAL_STORAGE`) runs **once** on initial launch instead of nagging on every open.
+  - Clicking Camera or Microphone **Allow** requests only the missing permission rather than re-requesting both or re-prompting granted permissions.
+  - Permanently denied permissions open Android's App Info -> Permissions screen; UI explicitly guides users to pick **"While using the app"** instead of **"Only this time"** (which Android auto-revokes shortly after leaving the app).
+  - `PermissionsDialog` `"Photos & Media"` reflects actual `Granted ✓` state dynamically.
+- **Strict FGS Type Separation (`RemoteCameraService.kt` + `RemoteSessionService.kt`):**
+  - Tracks `hasCameraFgs` and `hasMicrophoneFgs` independently. An active `FOREGROUND_SERVICE_TYPE_MICROPHONE` service **never** unlocks background `CAMERA` FGS promotion on Android 14–16.
+- **Owner-Enabled Remote Audio Standby (`ACTION_START_AUDIO_STANDBY`):**
+  - Started **only** by explicit owner action while AirLink is visible (with `RECORD_AUDIO` granted), using `FOREGROUND_SERVICE_TYPE_MICROPHONE` (no 6-hour OS timeout limit on Android 14/15/16). Captures **zero** audio until an authorized Parent sends `request_audio_view`, and downgrades back to standby on `stop_audio_view` instead of killing Standby.
+- **Notification Sync (`NotificationSyncService` + `NotificationOutbox`):**
+  - `play` flavor implements `onListenerConnected()` / `onListenerDisconnected()` with `requestRebind()`, filters group summaries/ongoing/self events, queues up to `50` offline alerts in `NotificationOutbox` until WebRTC connects, and reports capability via `device_status` so even a Sideload Parent displays notifications from a Play Child. `sideload` flavor remains completely free of `NotificationListenerService`.
 
 ---
 

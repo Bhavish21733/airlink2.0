@@ -32,7 +32,23 @@ object RemoteDeviceSelector {
                 val prev = byIdExisting[rec.deviceId]
                 val isOnlineNow = rec.isOnline || onlineIds.contains(rec.deviceId)
                 val bestLastSeen = maxOf(rec.lastSeenAtMs, prev?.lastSeenAtMs ?: 0L)
-                rec.copy(isOnline = isOnlineNow, lastSeenAtMs = bestLastSeen)
+                val bestHeartbeat = maxOf(rec.lastHeartbeatAtMs, prev?.lastHeartbeatAtMs ?: 0L)
+                val bestEpoch = maxOf(rec.presenceEpoch, prev?.presenceEpoch ?: 0L)
+                val resolvedState = when {
+                    prev?.reachabilityState == DeviceReachabilityState.CONNECTED -> DeviceReachabilityState.CONNECTED
+                    prev?.reachabilityState == DeviceReachabilityState.RECONNECTING -> DeviceReachabilityState.RECONNECTING
+                    prev?.reachabilityState == DeviceReachabilityState.CONNECTING -> DeviceReachabilityState.CONNECTING
+                    isOnlineNow -> DeviceReachabilityState.ONLINE
+                    bestLastSeen > 0L -> DeviceReachabilityState.LAST_SEEN
+                    else -> DeviceReachabilityState.OFFLINE
+                }
+                rec.copy(
+                    isOnline = isOnlineNow,
+                    lastSeenAtMs = bestLastSeen,
+                    reachabilityState = resolvedState,
+                    lastHeartbeatAtMs = bestHeartbeat,
+                    presenceEpoch = bestEpoch
+                )
             }
             .sortedWith(
                 compareByDescending<RemoteDeviceRecord> { it.isOnline }
@@ -53,16 +69,31 @@ object RemoteDeviceSelector {
         filterRole: RemoteRole?,
         nowMs: Long = System.currentTimeMillis()
     ): List<RemoteDeviceRecord> {
-        val onlineIds = peers.map { it.deviceId }.toSet()
+        val byPeerId = peers.associateBy { it.deviceId }
         val merged = existing
             .asSequence()
             .filter { !it.revoked }
             .filter { filterRole == null || it.role == filterRole.wireValue }
             .map { d ->
-                val nowOnline = onlineIds.contains(d.deviceId)
+                val onlineInfo = byPeerId[d.deviceId]
+                val nowOnline = onlineInfo != null
+                val bestLastSeen = if (nowOnline || d.isOnline) nowMs else d.lastSeenAtMs
+                val preservedActive = d.reachabilityState == DeviceReachabilityState.CONNECTED ||
+                    d.reachabilityState == DeviceReachabilityState.CONNECTING ||
+                    d.reachabilityState == DeviceReachabilityState.RECONNECTING
+                val newState = when {
+                    preservedActive -> d.reachabilityState
+                    nowOnline -> DeviceReachabilityState.ONLINE
+                    bestLastSeen > 0L -> DeviceReachabilityState.LAST_SEEN
+                    else -> DeviceReachabilityState.OFFLINE
+                }
                 d.copy(
                     isOnline = nowOnline,
-                    lastSeenAtMs = if (nowOnline || d.isOnline) nowMs else d.lastSeenAtMs
+                    lastSeenAtMs = bestLastSeen,
+                    reachabilityState = newState,
+                    lastHeartbeatAtMs = onlineInfo?.lastHeartbeatAtMs?.takeIf { it > 0L }
+                        ?: if (nowOnline) nowMs else d.lastHeartbeatAtMs,
+                    presenceEpoch = maxOf(onlineInfo?.presenceEpoch ?: 0L, d.presenceEpoch)
                 )
             }
             .toMutableList()
@@ -78,7 +109,10 @@ object RemoteDeviceSelector {
                         platform = p.clientType,
                         ownerUid = ownerUid,
                         isOnline = true,
-                        lastSeenAtMs = nowMs
+                        lastSeenAtMs = nowMs,
+                        reachabilityState = DeviceReachabilityState.ONLINE,
+                        lastHeartbeatAtMs = p.lastHeartbeatAtMs.takeIf { it > 0L } ?: nowMs,
+                        presenceEpoch = p.presenceEpoch
                     )
                 )
             }
@@ -109,6 +143,19 @@ object RemoteDeviceSelector {
 
         if (children.size == 1) return ChildSelectionResult.Selected(children.first())
         return ChildSelectionResult.RequireChooser(children)
+    }
+
+    fun formatReachabilityBadge(
+        state: DeviceReachabilityState,
+        lastSeenAtMs: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): String = when (state) {
+        DeviceReachabilityState.ONLINE -> "Online"
+        DeviceReachabilityState.CONNECTING -> "Connecting..."
+        DeviceReachabilityState.CONNECTED -> "Connected"
+        DeviceReachabilityState.RECONNECTING -> "Reconnecting..."
+        DeviceReachabilityState.OFFLINE -> if (lastSeenAtMs > 0L) formatLastSeenLabel(lastSeenAtMs, false, nowMs) else "Offline"
+        DeviceReachabilityState.LAST_SEEN -> formatLastSeenLabel(lastSeenAtMs, false, nowMs)
     }
 
     fun formatLastSeenLabel(lastSeenAtMs: Long, isOnline: Boolean, nowMs: Long = System.currentTimeMillis()): String {

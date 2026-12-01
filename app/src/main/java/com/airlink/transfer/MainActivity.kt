@@ -9,6 +9,8 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -20,8 +22,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.airlink.transfer.billing.BillingManager
+import com.airlink.transfer.remote.security.PermissionPromptPlanner
 import com.airlink.transfer.remote.service.RemoteCameraService
 import com.airlink.transfer.remote.service.RemoteScreenShareService
 import com.airlink.transfer.remote.service.RemoteSessionService
@@ -113,7 +117,10 @@ class MainActivity : ComponentActivity() {
             handleCameraConsentApproved(front, audio, resolution)
         }
 
-        requestNeededPermissions()
+        if (!uiPrefs.getBoolean("startup_perms_prompted_once", false)) {
+            uiPrefs.edit().putBoolean("startup_perms_prompted_once", true).apply()
+            requestNeededPermissions(initialAutoLaunch = true)
+        }
 
         val airLightPalette = lightColorScheme(
             primary = Color(0xFF3B5BDB),
@@ -148,11 +155,14 @@ class MainActivity : ComponentActivity() {
                     onRequestScreenMirror = { launchScreenMirrorPrompt() },
                     onRequestRemoteScreenShare = { launchRemoteScreenPrompt() },
                     onArmChildScreenMirror = { launchArmChildScreenPrompt() },
-                    onRequestMediaPermissions = { requestNeededPermissions() },
-                    onRequestCameraMicPermissions = {
-                        permissionLauncher.launch(
-                            arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-                        )
+                    onRequestMediaPermissions = { requestNeededPermissions(initialAutoLaunch = false) },
+                    onRequestCameraMicPermissions = { requestCameraOrMicPermissions(needCamera = true, needMic = true) },
+                    onRequestSinglePermission = { perm ->
+                        when (perm) {
+                            Manifest.permission.CAMERA -> requestCameraOrMicPermissions(needCamera = true, needMic = false)
+                            Manifest.permission.RECORD_AUDIO -> requestCameraOrMicPermissions(needCamera = false, needMic = true)
+                            else -> requestCameraOrMicPermissions(needCamera = true, needMic = true)
+                        }
                     },
                     onPickFilesToSend = { callback ->
                         pendingFileCallback = callback
@@ -218,7 +228,50 @@ class MainActivity : ComponentActivity() {
         armChildScreenLauncher.launch(manager.createScreenCaptureIntent())
     }
 
-    private fun requestNeededPermissions() {
+    private fun requestCameraOrMicPermissions(needCamera: Boolean, needMic: Boolean) {
+        val prefs = getSharedPreferences("airlink_ui_prefs", Context.MODE_PRIVATE)
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val camAskedBefore = prefs.getBoolean("asked_${Manifest.permission.CAMERA}", false)
+        val micAskedBefore = prefs.getBoolean("asked_${Manifest.permission.RECORD_AUDIO}", false)
+        val camBlocked = camAskedBefore && !hasCam &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.CAMERA)
+        val micBlocked = micAskedBefore && !hasMic &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.RECORD_AUDIO)
+
+        val plan = PermissionPromptPlanner.planCameraAndMicRequest(
+            cameraGranted = hasCam,
+            micGranted = hasMic,
+            needCamera = needCamera,
+            needMic = needMic,
+            cameraPermanentlyDenied = camBlocked,
+            micPermanentlyDenied = micBlocked
+        )
+
+        if (plan.shouldOpenAppSettings) {
+            Toast.makeText(this, plan.guidanceMessage, Toast.LENGTH_LONG).show()
+            openAppPermissionsSettings()
+        } else if (plan.toRequest.isEmpty()) {
+            Toast.makeText(this, plan.guidanceMessage, Toast.LENGTH_SHORT).show()
+        } else {
+            val editor = prefs.edit()
+            plan.toRequest.forEach { editor.putBoolean("asked_$it", true) }
+            editor.apply()
+            permissionLauncher.launch(plan.toRequest.toTypedArray())
+        }
+    }
+
+    private fun openAppPermissionsSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(intent) }
+    }
+
+    private fun requestNeededPermissions(initialAutoLaunch: Boolean = false) {
         val candidates = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             candidates.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -235,8 +288,25 @@ class MainActivity : ComponentActivity() {
         val missing = candidates.filter { perm ->
             ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
         }
-        if (missing.isNotEmpty()) {
-            permissionLauncher.launch(missing.toTypedArray())
+        if (missing.isEmpty()) {
+            if (!initialAutoLaunch) {
+                Toast.makeText(this, "Media & Notification permissions already granted.", Toast.LENGTH_SHORT).show()
+            }
+            return
         }
+        val prefs = getSharedPreferences("airlink_ui_prefs", Context.MODE_PRIVATE)
+        val permanentlyBlocked = !initialAutoLaunch && missing.all { perm ->
+            prefs.getBoolean("asked_$perm", false) &&
+                !ActivityCompat.shouldShowRequestPermissionRationale(this, perm)
+        }
+        if (permanentlyBlocked) {
+            Toast.makeText(this, "Open App Settings -> Permissions to allow Media access.", Toast.LENGTH_LONG).show()
+            openAppPermissionsSettings()
+            return
+        }
+        val editor = prefs.edit()
+        missing.forEach { editor.putBoolean("asked_$it", true) }
+        editor.apply()
+        permissionLauncher.launch(missing.toTypedArray())
     }
 }

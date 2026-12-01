@@ -37,6 +37,8 @@ export function loadConfig(env = process.env) {
     allowedOrigins: splitCsv(env.ALLOWED_ORIGINS || ""),
     authTimeoutMs: parseIntOrDefault(env.AUTH_TIMEOUT_MS, 8000),
     heartbeatIntervalMs: parseIntOrDefault(env.HEARTBEAT_INTERVAL_MS, 25_000),
+    heartbeatTimeoutMs: parseIntOrDefault(env.HEARTBEAT_TIMEOUT_MS, 70_000),
+    presenceGraceMs: parseIntOrDefault(env.PRESENCE_GRACE_MS, 15_000),
     signalingMaxMsgPerMin: parseIntOrDefault(env.SIGNALING_MAX_MSG_PER_MIN, 240),
     sessionPendingTtlMs: parseIntOrDefault(env.SESSION_PENDING_TTL_MS, 60_000),
     sessionMaxDurationMs: parseIntOrDefault(env.SESSION_MAX_DURATION_MS, 4 * 60 * 60 * 1000)

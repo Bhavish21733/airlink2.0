@@ -193,6 +193,8 @@ fun DeviceControllerWorkspace(
 
         if (statusNote.isNotBlank()) {
             Text(statusNote, style = MaterialTheme.typography.bodySmall, color = Color(0xFF10B981))
+        } else if (!isLocalMode && remote.connectionStageDetail.isNotBlank()) {
+            Text(remote.connectionStageDetail, style = MaterialTheme.typography.bodySmall, color = Color(0xFF3B5BDB))
         }
         if (errorNote.isNotBlank()) {
             Card(
@@ -408,7 +410,37 @@ private fun ControllerCameraPanel(isLocalMode: Boolean) {
                         contentDescription = null
                     )
                     Spacer(Modifier.size(6.dp))
-                    Text(if (micActiveNow) "Stop One-Way Audio" else "One-Way Audio Only (Mic Listen)")
+                    Text(
+                        when {
+                            micActiveNow -> "Stop One-Way Audio"
+                            !isLocalMode && remote.childAudioStandbyActive -> "One-Way Audio (Child Standby Armed)"
+                            else -> "One-Way Audio Only (Mic Listen)"
+                        }
+                    )
+                }
+                if (!isLocalMode && (remote.isRemoteAudioOnlyActive || (remote.isRemoteCameraActive && remote.isCameraAudioEnabled))) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val currentRoute = remote.audioOutputRoute
+                        OutlinedButton(
+                            onClick = { RemoteSessionService.activeInstance?.setAudioOutputRoute("speaker") },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (currentRoute == "speaker") "Speaker ✓" else "Speaker", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = { RemoteSessionService.activeInstance?.setAudioOutputRoute("earpiece") },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (currentRoute == "earpiece") "Earpiece ✓" else "Earpiece", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = { RemoteSessionService.activeInstance?.setAudioOutputRoute("bluetooth") },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (currentRoute == "bluetooth") "Headset ✓" else "Headset", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = { RemoteSessionService.activeInstance?.setRemoteAudioMuted(!remote.isRemoteAudioMuted) },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (remote.isRemoteAudioMuted) "Unmute" else "Mute", style = MaterialTheme.typography.labelSmall) }
+                    }
                 }
             }
 
@@ -997,8 +1029,14 @@ private fun ControllerAppsAndClipboardPanel(isLocalMode: Boolean) {
 private fun ControllerAlertsPanel(isLocalMode: Boolean) {
     val localState by LocalPeerSessionManager.state.collectAsState()
     val uiState by ServerState.state.collectAsState()
-    val list = if (isLocalMode) localState.notifications else uiState.remote.remoteNotifications
-    val supported = if (isLocalMode) localState.notificationSyncSupported else NotificationSyncService.isSupported()
+    val remote = uiState.remote
+    val list = if (isLocalMode) localState.notifications else remote.remoteNotifications
+    val childSupported = remote.childNotificationSyncSupported
+    val supported = if (isLocalMode) {
+        localState.notificationSyncSupported
+    } else {
+        childSupported != false
+    }
 
     Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1016,13 +1054,27 @@ private fun ControllerAlertsPanel(isLocalMode: Boolean) {
             }
             if (!supported) {
                 Text(
-                    "Notification Sync is unavailable on Sideload builds (Play Protect restriction). Install the Play build for live notification mirroring.",
+                    if (isLocalMode) {
+                        "Notification Sync is unavailable on Sideload builds (Play Protect restriction). Install the Play build on Child for live alerts."
+                    } else {
+                        "The connected Child phone is running the Sideload build (which omits NotificationListenerService). Install the Play build on the Child phone to receive notifications here."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            } else if (list.isEmpty()) {
+            } else if (!isLocalMode && childSupported == true && (!remote.childNotificationSyncEnabled || !remote.childNotificationListenerConnected)) {
+                Text(
+                    when {
+                        !remote.childNotificationSyncEnabled -> "Child notification access or sync toggle is currently disabled on Child phone."
+                        else -> "Child Notification Listener is disconnected — tap Rebind in Child Phone -> Device Permissions."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            if (supported && list.isEmpty()) {
                 Text("No synced notifications yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
+            } else if (supported) {
                 list.take(30).forEach { n ->
                     Card(
                         modifier = Modifier.fillMaxWidth(),

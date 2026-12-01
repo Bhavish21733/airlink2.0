@@ -19,13 +19,20 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
 import com.airlink.transfer.BuildConfig
 import com.airlink.transfer.MainActivity
 import com.airlink.transfer.data.ClipboardHelper
 import com.airlink.transfer.data.MediaStorageHelper
+import com.airlink.transfer.data.NotificationOutbox
 import com.airlink.transfer.data.NotificationPrivacyFilter
 import com.airlink.transfer.data.NotificationPrivacyPrefs
 import com.airlink.transfer.model.ServerState
@@ -33,6 +40,8 @@ import com.airlink.transfer.model.SyncedNotification
 import com.airlink.transfer.remote.auth.FirebaseAuthRepository
 import com.airlink.transfer.remote.firestore.DeviceRegistryRepository
 import com.airlink.transfer.remote.model.AssistGuidance
+import com.airlink.transfer.remote.model.DeviceReachabilityState
+import com.airlink.transfer.remote.model.DeviceReachabilityTracker
 import com.airlink.transfer.remote.model.IceConfigBundle
 import com.airlink.transfer.remote.model.OnlinePeerInfo
 import com.airlink.transfer.remote.model.PendingConsentPrompt
@@ -42,6 +51,7 @@ import com.airlink.transfer.remote.model.RemotePhase
 import com.airlink.transfer.remote.model.RemoteRole
 import com.airlink.transfer.remote.model.ScreenCaptureMode
 import com.airlink.transfer.remote.rtc.CameraTorchHelper
+import com.airlink.transfer.remote.rtc.RemoteAudioRouter
 import com.airlink.transfer.remote.rtc.RemoteProtocol
 import com.airlink.transfer.remote.rtc.WebRtcEglProvider
 import com.airlink.transfer.remote.rtc.WebRtcPeerManager
@@ -57,14 +67,17 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import org.webrtc.AudioTrack
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.PeerConnection
 import org.webrtc.SessionDescription
 import org.webrtc.VideoTrack
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerManager.Listener {
 
@@ -79,9 +92,13 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     private var signalingClient: SignalingClient? = null
     private var rtcManager: WebRtcPeerManager? = null
     private var fileCoordinator: RemoteProtocol.FileTransferCoordinator? = null
+    private var audioRouter: RemoteAudioRouter? = null
+    private val reachabilityTracker = DeviceReachabilityTracker()
+    private val notificationOutbox = NotificationOutbox()
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var notifJob: Job? = null
+    private var notifListenerJob: Job? = null
     private var connectionTimeoutJob: Job? = null
     private var iceRestartJob: Job? = null
 
@@ -92,6 +109,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     private var activeSignalingSessionId: String = ""
     private var pendingConnectDeviceId: String? = null
     private var isInitiatorRole: Boolean = false
+    private var hasAttemptedIceRestartOnFailure: Boolean = false
     private var pendingCameraFront: Boolean = false
     private var pendingCameraAudio: Boolean = false
     private var pendingCameraResolution: String = "720p"
@@ -110,12 +128,16 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         // Reconcile stale prefs safely without wiping an already-live Mode B capture in this process.
         RemoteScreenShareService.reconcileProcessState(applicationContext)
         val initialChildAuth = childAuthStore.load()
+        audioRouter = RemoteAudioRouter(applicationContext)
 
         ServerState.updateRemote {
             it.copy(
                 auditLogs = auditStore.loadAll(),
                 childAuth = initialChildAuth,
-                remoteAccessAllowed = !initialChildAuth.remoteAccessPaused
+                remoteAccessAllowed = !initialChildAuth.remoteAccessPaused,
+                childNotificationListenerConnected = NotificationSyncService.listenerConnected.value,
+                childAudioStandbyActive = RemoteCameraService.isAudioStandbyActive,
+                batteryOptimizationIgnored = checkBatteryOptimizationIgnored()
             )
         }
 
@@ -173,6 +195,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                     .edit()
                     .putBoolean("standby_opted_in", false)
                     .apply()
+                schedulePeriodicWakeSync(false)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -201,6 +224,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 } else {
                     ServerState.state.value.remote.role
                 }
+                schedulePeriodicWakeSync(savedRole == RemoteRole.MANAGED)
                 val savedWss = remotePrefs.getString("wss_url", null)?.takeIf { it.isNotBlank() }
                     ?: ServerState.state.value.remote.signalingUrl.ifBlank { BuildConfig.REMOTE_SIGNALING_WSS_URL }
                 val savedApi = remotePrefs.getString("api_url", null)?.takeIf { it.isNotBlank() }
@@ -307,9 +331,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     }
 
     private fun acceptAuthorizedSession(fromId: String, fromClient: String, incomingSessionId: String) {
+        val now = System.currentTimeMillis()
         targetPeerId = fromId
         activeSignalingSessionId = incomingSessionId
         isInitiatorRole = false
+        hasAttemptedIceRestartOnFailure = false
+        reachabilityTracker.onIncomingSessionAccepted(fromId, incomingSessionId, now)
         val ice = currentIceConfig
         if (ice != null) {
             rtcManager?.startPeerConnection(
@@ -332,36 +359,77 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 pendingActionMessage = "",
                 phase = RemotePhase.NEGOTIATING_WEBRTC,
                 connectedPeerId = fromId,
+                selectedReachabilityState = DeviceReachabilityState.CONNECTING,
+                connectionStageDetail = "Negotiating WebRTC with $fromId...",
                 statusMessage = "Connected to $fromId"
             )
         }
+        refreshDeviceReachabilityInState()
         startSessionTimeoutWatchdog()
     }
 
     fun initiateRemoteConnection(peerDeviceId: String) {
+        val now = System.currentTimeMillis()
+        val attemptResult = reachabilityTracker.beginAttempt(peerDeviceId, now)
+        when (attemptResult) {
+            is DeviceReachabilityTracker.BeginAttemptResult.AlreadyConnected -> {
+                ServerState.updateRemote {
+                    it.copy(statusMessage = "Already connected to $peerDeviceId", errorMessage = "")
+                }
+                return
+            }
+            is DeviceReachabilityTracker.BeginAttemptResult.AlreadyInProgress -> {
+                ServerState.updateRemote {
+                    it.copy(
+                        statusMessage = "Connection already in progress for $peerDeviceId...",
+                        errorMessage = ""
+                    )
+                }
+                return
+            }
+            is DeviceReachabilityTracker.BeginAttemptResult.Started -> Unit
+        }
+
+        val startedAttempt = attemptResult
         val ice = currentIceConfig
         if (ice == null) {
             pendingConnectDeviceId = peerDeviceId
+            targetPeerId = peerDeviceId
+            isInitiatorRole = true
             ServerState.updateRemote {
                 it.copy(
+                    phase = RemotePhase.AUTHENTICATING,
                     connectedPeerId = peerDeviceId,
+                    selectedReachabilityState = DeviceReachabilityState.CONNECTING,
+                    connectionStageDetail = "Connecting to cloud signaling (first wake may take up to 45s on server cold start)...",
                     errorMessage = "",
                     statusMessage = "Connecting to cloud signaling..."
                 )
             }
+            refreshDeviceReachabilityInState()
+            startSessionTimeoutWatchdog()
             return
         }
         pendingConnectDeviceId = null
         targetPeerId = peerDeviceId
         isInitiatorRole = true
+        hasAttemptedIceRestartOnFailure = false
+        val waking = startedAttempt.shouldSendWake
         ServerState.updateRemote {
             it.copy(
-                phase = RemotePhase.NEGOTIATING_WEBRTC,
+                phase = if (waking) RemotePhase.WAKING_DEVICE else RemotePhase.NEGOTIATING_WEBRTC,
                 connectedPeerId = peerDeviceId,
+                selectedReachabilityState = DeviceReachabilityState.CONNECTING,
+                connectionStageDetail = if (waking) {
+                    "Sending high-priority push wake to Child device (waiting up to 55s)..."
+                } else {
+                    "Child online on signaling — starting WebRTC session..."
+                },
                 errorMessage = "",
-                statusMessage = "Requesting remote session..."
+                statusMessage = if (waking) "Waking child device..." else "Requesting remote session..."
             )
         }
+        refreshDeviceReachabilityInState()
 
         startSessionTimeoutWatchdog()
         val apiBase = ServerState.state.value.remote.apiBaseUrl.ifBlank { BuildConfig.REMOTE_API_BASE_URL }
@@ -430,7 +498,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                         includeAudio = pendingCameraAudio,
                         hasCameraPermission = hasCamPerm,
                         hasMicPermission = hasMicPerm,
-                        isForegroundEligible = isAppInForeground || RemoteCameraService.isRunning
+                        isForegroundEligible = isAppInForeground || RemoteCameraService.hasCameraFgs
                     )
                     if (!decision.allowed) {
                         reportCameraRejected(decision.reason)
@@ -482,11 +550,24 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         fileCoordinator?.cancelTransfer(tid)
     }
 
-    fun disconnectPeerSession() {
+    fun disconnectPeerSession(preserveAudioStandby: Boolean = true) {
         connectionTimeoutJob?.cancel()
+        iceRestartJob?.cancel()
+        reachabilityTracker.clearAttempt(targetPeerId.ifBlank { null })
+        hasAttemptedIceRestartOnFailure = false
+        audioRouter?.release()
         // Mode A stops on session end; Mode B keeps single VirtualDisplay alive until disabled/revoked/destroyed
         RemoteScreenShareService.stopIfStandardMode(applicationContext)
-        stopService(Intent(applicationContext, RemoteCameraService::class.java))
+        if (preserveAudioStandby && RemoteCameraService.isAudioStandbyActive) {
+            ContextCompat.startForegroundService(
+                applicationContext,
+                Intent(applicationContext, RemoteCameraService::class.java).apply {
+                    action = RemoteCameraService.ACTION_DOWNGRADE_TO_AUDIO_STANDBY
+                }
+            )
+        } else {
+            stopService(Intent(applicationContext, RemoteCameraService::class.java))
+        }
         if (targetPeerId.isNotBlank()) {
             signalingClient?.sendJson(JSONObject().apply {
                 put("type", "bye")
@@ -503,6 +584,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             it.copy(
                 phase = if (it.isStandbyActive) RemotePhase.SIGNALING_ONLINE else RemotePhase.IDLE,
                 connectedPeerId = "",
+                selectedReachabilityState = DeviceReachabilityState.ONLINE,
+                connectionStageDetail = "",
                 activeIceCandidateType = "",
                 isRemoteScreenActive = false,
                 isRemoteCameraActive = false,
@@ -517,6 +600,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 statusMessage = "Session ended"
             )
         }
+        refreshDeviceReachabilityInState()
         if (ServerState.state.value.remote.isStandbyActive) {
             updateStandbyNotification("Standby online for remote access")
         }
@@ -525,16 +609,35 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     private fun startSessionTimeoutWatchdog() {
         connectionTimeoutJob?.cancel()
         connectionTimeoutJob = scope.launch {
-            delay(25_000L)
-            val phase = ServerState.state.value.remote.phase
-            if (phase == RemotePhase.NEGOTIATING_WEBRTC || phase == RemotePhase.WAKING_DEVICE) {
-                ServerState.updateRemote {
-                    it.copy(
-                        phase = RemotePhase.ERROR,
-                        errorMessage = "Connection timed out (25s). Device may be asleep or blocked without TURN."
-                    )
+            while (isActive) {
+                delay(1_000L)
+                when (val outcome = reachabilityTracker.evaluateWatchdog(System.currentTimeMillis())) {
+                    is DeviceReachabilityTracker.WatchdogOutcome.None -> Unit
+                    is DeviceReachabilityTracker.WatchdogOutcome.RetryWakeRequest -> {
+                        val peer = targetPeerId
+                        if (peer.isNotBlank() && isInitiatorRole) {
+                            signalingClient?.sendJson(JSONObject().apply {
+                                put("type", "session-request")
+                                put("toDeviceId", peer)
+                            })
+                        }
+                    }
+                    is DeviceReachabilityTracker.WatchdogOutcome.TimedOut -> {
+                        rtcManager?.closePeerConnection()
+                        pendingConnectDeviceId = null
+                        activeSignalingSessionId = ""
+                        ServerState.updateRemote {
+                            it.copy(
+                                phase = RemotePhase.ERROR,
+                                connectedPeerId = "",
+                                connectionStageDetail = outcome.message,
+                                errorMessage = outcome.message
+                            )
+                        }
+                        refreshDeviceReachabilityInState()
+                        break
+                    }
                 }
-                rtcManager?.closePeerConnection()
             }
         }
     }
@@ -544,30 +647,144 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         notifJob = scope.launch {
             NotificationSyncService.liveEvents.collect { notif ->
                 val state = ServerState.state.value.remote
-                if (state.role == RemoteRole.MANAGED &&
-                    (state.phase == RemotePhase.CONNECTED_P2P || state.phase == RemotePhase.CONNECTED_TURN)
-                ) {
+                if (state.role == RemoteRole.MANAGED) {
                     val filtered = NotificationPrivacyFilter.filterForRemote(notif, privacyPrefs.load())
                     if (filtered != null) {
-                        sendNotificationPacket(filtered)
+                        val channelOpen = state.phase == RemotePhase.CONNECTED_P2P ||
+                            state.phase == RemotePhase.CONNECTED_TURN
+                        when (val enq = notificationOutbox.recordOrQueue(filtered, channelReady = channelOpen)) {
+                            is NotificationOutbox.EnqueueResult.SendNow -> {
+                                if (!sendNotificationPacket(enq.item)) {
+                                    notificationOutbox.requeueFront(listOf(enq.item))
+                                }
+                            }
+                            is NotificationOutbox.EnqueueResult.Queued,
+                            is NotificationOutbox.EnqueueResult.DroppedDuplicate -> Unit
+                        }
                     }
+                }
+            }
+        }
+
+        notifListenerJob?.cancel()
+        notifListenerJob = scope.launch {
+            NotificationSyncService.listenerConnected.collect { bound ->
+                ServerState.updateRemote { it.copy(childNotificationListenerConnected = bound) }
+                if (ServerState.state.value.remote.role == RemoteRole.MANAGED) {
+                    sendDeviceStatusUpdate()
                 }
             }
         }
     }
 
-    private fun sendNotificationPacket(notif: SyncedNotification) {
-        sendControlJson(JSONObject().apply {
+    private fun sendNotificationPacket(notif: SyncedNotification): Boolean {
+        return sendControlJson(JSONObject().apply {
             put("op", "notification")
             put("app", notif.app)
             put("title", notif.title)
             put("text", notif.text)
             put("timestamp", notif.timestamp)
+            if (notif.packageName.isNotBlank()) put("packageName", notif.packageName)
+            if (notif.key.isNotBlank()) put("key", notif.key)
         })
     }
 
-    private fun sendControlJson(json: JSONObject) {
-        rtcManager?.sendControlText(json.toString())
+    private fun sendControlJson(json: JSONObject): Boolean {
+        return rtcManager?.sendControlText(json.toString()) == true
+    }
+
+    private fun flushPendingNotifications() {
+        val pending = notificationOutbox.drainAll()
+        if (pending.isEmpty()) return
+        for (i in pending.indices) {
+            if (!sendNotificationPacket(pending[i])) {
+                notificationOutbox.requeueFront(pending.subList(i, pending.size))
+                break
+            }
+        }
+    }
+
+    fun sendDeviceStatusUpdate() {
+        val state = ServerState.state.value.remote
+        if (state.role != RemoteRole.MANAGED) return
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val battery = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val freeBytes = StatFs(Environment.getDataDirectory().path).availableBytes
+        val privacyCfg = privacyPrefs.load()
+        val osEnabled = NotificationSyncService.isEnabled(applicationContext)
+        sendControlJson(JSONObject().apply {
+            put("op", "device_status")
+            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("battery", battery)
+            put("freeBytes", freeBytes)
+            put("notificationSyncSupported", NotificationSyncService.isSupported())
+            put("notificationSyncEnabled", NotificationSyncService.isSupported() && osEnabled && privacyCfg.syncEnabled)
+            put("notificationListenerConnected", NotificationSyncService.listenerConnected.value)
+            put("audioStandbyActive", RemoteCameraService.isAudioStandbyActive)
+            put("screenMirrorArmed", RemoteScreenShareService.isCaptureReady())
+        })
+    }
+
+    fun setAudioOutputRoute(route: String) {
+        val chosen = audioRouter?.applyRoute(route)?.wireValue ?: route
+        ServerState.updateRemote { it.copy(audioOutputRoute = chosen) }
+    }
+
+    fun setRemoteAudioMuted(muted: Boolean) {
+        rtcManager?.setRemoteAudioMuted(muted)
+        ServerState.updateRemote { it.copy(isRemoteAudioMuted = muted) }
+    }
+
+    private fun checkBatteryOptimizationIgnored(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun schedulePeriodicWakeSync(enabled: Boolean) {
+        val wm = WorkManager.getInstance(applicationContext)
+        if (!enabled) {
+            runCatching { wm.cancelUniqueWork("airlink_periodic_standby_sync") }
+            return
+        }
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val req = PeriodicWorkRequestBuilder<StandbySyncWorker>(15, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .build()
+        runCatching {
+            wm.enqueueUniquePeriodicWork(
+                "airlink_periodic_standby_sync",
+                ExistingPeriodicWorkPolicy.KEEP,
+                req
+            )
+        }
+    }
+
+    private fun refreshDeviceReachabilityInState() {
+        ServerState.updateRemote { state ->
+            val updatedDevices = state.devices.map { rec ->
+                rec.copy(
+                    reachabilityState = reachabilityTracker.computeReachability(rec, state.connectedPeerId)
+                )
+            }
+            val selectedRec = updatedDevices.firstOrNull {
+                it.deviceId == state.selectedDeviceId || it.deviceId == state.connectedPeerId
+            }
+            state.copy(
+                devices = updatedDevices,
+                selectedReachabilityState = selectedRec?.reachabilityState
+                    ?: if (state.phase == RemotePhase.CONNECTED_P2P || state.phase == RemotePhase.CONNECTED_TURN) {
+                        DeviceReachabilityState.CONNECTED
+                    } else if (state.phase == RemotePhase.RECONNECTING) {
+                        DeviceReachabilityState.RECONNECTING
+                    } else if (state.phase == RemotePhase.WAKING_DEVICE || state.phase == RemotePhase.NEGOTIATING_WEBRTC) {
+                        DeviceReachabilityState.CONNECTING
+                    } else {
+                        DeviceReachabilityState.OFFLINE
+                    }
+            )
+        }
     }
 
     // SignalingClient.Listener callbacks
@@ -580,14 +797,18 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         ServerState.updateRemote {
             it.copy(
                 phase = RemotePhase.SIGNALING_ONLINE,
+                signalingConnected = true,
                 isStandbyActive = true,
                 isTurnConfigured = iceConfig.turnConfigured,
                 turnMode = iceConfig.turnMode,
                 errorMessage = "",
+                connectionStageDetail = "",
+                batteryOptimizationIgnored = checkBatteryOptimizationIgnored(),
                 statusMessage = "Online as ${if (currentRole == RemoteRole.MANAGED) "Child Phone" else "Parent Phone"}"
             )
         }
         updateStandbyNotification("Online as ${if (currentRole == RemoteRole.MANAGED) "Child Phone" else "Parent Phone"}")
+        signalingClient?.requestOnlinePeers()
         scope.launch(Dispatchers.IO) {
             registryRepo.touchLastSeen(currentRole)
             if (currentRole == RemoteRole.MANAGED) {
@@ -596,20 +817,74 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         }
         pendingConnectDeviceId?.let { queued ->
             pendingConnectDeviceId = null
+            reachabilityTracker.clearAttempt(queued)
             initiateRemoteConnection(queued)
         }
     }
 
     override fun onOnlinePeers(peers: List<OnlinePeerInfo>) {
+        val now = System.currentTimeMillis()
+        reachabilityTracker.onOnlinePeersSnapshot(peers, now)
         ServerState.updateRemote { state ->
             val filterRole = if (state.role == RemoteRole.CONTROLLER) RemoteRole.MANAGED else null
             val merged = RemoteDeviceSelector.applyOnlinePeers(
                 existing = state.devices,
                 peers = peers,
                 ownerUid = state.uid,
-                filterRole = filterRole
+                filterRole = filterRole,
+                nowMs = now
             )
             state.copy(devices = merged)
+        }
+        refreshDeviceReachabilityInState()
+    }
+
+    override fun onPeerOnline(peer: OnlinePeerInfo) {
+        val now = System.currentTimeMillis()
+        val decision = reachabilityTracker.onPeerOnline(peer, now)
+        ServerState.updateRemote { state ->
+            val filterRole = if (state.role == RemoteRole.CONTROLLER) RemoteRole.MANAGED else null
+            if (filterRole != null && peer.role != filterRole.wireValue) {
+                return@updateRemote state
+            }
+            val currentList = state.devices
+            val updatedList = if (currentList.any { it.deviceId == peer.deviceId }) {
+                currentList.map { rec ->
+                    if (rec.deviceId == peer.deviceId) {
+                        rec.copy(
+                            isOnline = true,
+                            lastSeenAtMs = now,
+                            lastHeartbeatAtMs = peer.lastHeartbeatAtMs.takeIf { it > 0L } ?: now,
+                            presenceEpoch = maxOf(rec.presenceEpoch, peer.presenceEpoch),
+                            reachabilityState = DeviceReachabilityState.ONLINE
+                        )
+                    } else rec
+                }
+            } else {
+                RemoteDeviceSelector.applyOnlinePeers(
+                    existing = currentList,
+                    peers = listOf(peer),
+                    ownerUid = state.uid,
+                    filterRole = filterRole,
+                    nowMs = now
+                )
+            }
+            state.copy(devices = updatedList)
+        }
+        refreshDeviceReachabilityInState()
+
+        if (decision.shouldRetrySessionRequest && isInitiatorRole) {
+            ServerState.updateRemote {
+                it.copy(
+                    phase = RemotePhase.NEGOTIATING_WEBRTC,
+                    connectionStageDetail = "Child came online — starting WebRTC handshake...",
+                    statusMessage = "Negotiating session with ${peer.deviceName.ifBlank { peer.deviceId }}..."
+                )
+            }
+            signalingClient?.sendJson(JSONObject().apply {
+                put("type", "session-request")
+                put("toDeviceId", peer.deviceId)
+            })
         }
     }
 
@@ -683,9 +958,26 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 }
             }
             "session-accept" -> {
+                val now = System.currentTimeMillis()
                 val ice = currentIceConfig ?: return
                 targetPeerId = fromId
                 activeSignalingSessionId = incomingSessionId
+                reachabilityTracker.onSessionCreated(fromId, incomingSessionId, now)
+                reachabilityTracker.onSignalingProgress(
+                    peerId = fromId,
+                    stage = DeviceReachabilityTracker.AttemptStage.NEGOTIATING,
+                    sessionId = incomingSessionId,
+                    nowMs = now
+                )
+                ServerState.updateRemote {
+                    it.copy(
+                        phase = RemotePhase.NEGOTIATING_WEBRTC,
+                        selectedReachabilityState = DeviceReachabilityState.CONNECTING,
+                        connectionStageDetail = "Session accepted — exchanging WebRTC SDP & ICE candidates...",
+                        errorMessage = ""
+                    )
+                }
+                refreshDeviceReachabilityInState()
                 rtcManager?.startPeerConnection(
                     iceServers = ice.iceServers,
                     iceTransportMode = ServerState.state.value.remote.iceTransportMode,
@@ -695,15 +987,18 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             }
             "session-reject" -> {
                 connectionTimeoutJob?.cancel()
+                reachabilityTracker.clearAttempt(fromId.ifBlank { targetPeerId })
                 activeSignalingSessionId = ""
                 val reason = payload.optString("reason", "Session declined or disabled on remote device.")
                 ServerState.updateRemote {
                     it.copy(
                         phase = RemotePhase.SIGNALING_ONLINE,
                         connectedPeerId = "",
+                        connectionStageDetail = reason,
                         errorMessage = reason
                     )
                 }
+                refreshDeviceReachabilityInState()
             }
             "offer" -> {
                 if (incomingSessionId.isNotBlank() && activeSignalingSessionId.isNotBlank() &&
@@ -715,6 +1010,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                     activeSignalingSessionId = incomingSessionId
                 }
                 targetPeerId = fromId
+                reachabilityTracker.onSignalingProgress(
+                    peerId = fromId,
+                    stage = DeviceReachabilityTracker.AttemptStage.NEGOTIATING,
+                    sessionId = incomingSessionId,
+                    nowMs = System.currentTimeMillis()
+                )
                 rtcManager?.handleRemoteOffer(payload.optString("sdp"))
             }
             "answer" -> {
@@ -723,6 +1024,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 ) {
                     return
                 }
+                reachabilityTracker.onSignalingProgress(
+                    peerId = fromId,
+                    stage = DeviceReachabilityTracker.AttemptStage.NEGOTIATING,
+                    sessionId = incomingSessionId,
+                    nowMs = System.currentTimeMillis()
+                )
                 rtcManager?.handleRemoteAnswer(payload.optString("sdp"))
             }
             "ice-candidate" -> {
@@ -731,6 +1038,11 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 ) {
                     return
                 }
+                reachabilityTracker.onSignalingProgress(
+                    peerId = fromId,
+                    sessionId = incomingSessionId,
+                    nowMs = System.currentTimeMillis()
+                )
                 val cand = payload.optJSONObject("candidate") ?: return
                 rtcManager?.addIceCandidate(
                     cand.optString("sdpMid"),
@@ -738,14 +1050,107 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                     cand.optString("candidate")
                 )
             }
-            "bye" -> disconnectPeerSession()
+            "bye" -> {
+                if (incomingSessionId.isNotBlank() && activeSignalingSessionId.isNotBlank() &&
+                    incomingSessionId != activeSignalingSessionId
+                ) {
+                    return
+                }
+                disconnectPeerSession()
+            }
         }
     }
 
     override fun onPeerOffline(peerDeviceId: String) {
-        if (peerDeviceId == targetPeerId) {
-            disconnectPeerSession()
-            ServerState.updateRemote { it.copy(errorMessage = "Peer $peerDeviceId went offline.") }
+        onPeerOfflineDetail(peerDeviceId, reason = "", sessionId = null, presenceEpoch = 0L, lastHeartbeatAtMs = 0L)
+    }
+
+    override fun onPeerOfflineDetail(
+        peerDeviceId: String,
+        reason: String,
+        sessionId: String?,
+        presenceEpoch: Long,
+        lastHeartbeatAtMs: Long
+    ) {
+        val now = System.currentTimeMillis()
+        when (
+            val decision = reachabilityTracker.onPeerOffline(
+                peerDeviceId = peerDeviceId,
+                reason = reason,
+                incomingSessionId = sessionId,
+                incomingEpoch = presenceEpoch.takeIf { it > 0L },
+                nowMs = now
+            )
+        ) {
+            is DeviceReachabilityTracker.PeerOfflineDecision.IgnoreStale -> {
+                auditStore.record("STALE_OFFLINE_IGNORED", "$peerDeviceId: ${decision.detail}")
+                return
+            }
+            is DeviceReachabilityTracker.PeerOfflineDecision.KeepWaitingForWake -> {
+                ServerState.updateRemote {
+                    it.copy(
+                        phase = RemotePhase.WAKING_DEVICE,
+                        selectedReachabilityState = DeviceReachabilityState.CONNECTING,
+                        connectionStageDetail = decision.detail,
+                        errorMessage = "",
+                        statusMessage = decision.detail
+                    )
+                }
+                refreshDeviceReachabilityInState()
+                return
+            }
+            is DeviceReachabilityTracker.PeerOfflineDecision.EnterReconnecting -> {
+                ServerState.updateRemote { state ->
+                    val updatedList = state.devices.map { rec ->
+                        if (rec.deviceId == peerDeviceId) {
+                            rec.copy(
+                                isOnline = false,
+                                lastHeartbeatAtMs = maxOf(rec.lastHeartbeatAtMs, lastHeartbeatAtMs),
+                                reachabilityState = DeviceReachabilityState.RECONNECTING
+                            )
+                        } else rec
+                    }
+                    state.copy(
+                        devices = updatedList,
+                        phase = RemotePhase.RECONNECTING,
+                        selectedReachabilityState = DeviceReachabilityState.RECONNECTING,
+                        connectionStageDetail = decision.detail,
+                        statusMessage = decision.detail
+                    )
+                }
+                refreshDeviceReachabilityInState()
+                return
+            }
+            is DeviceReachabilityTracker.PeerOfflineDecision.MarkOffline -> {
+                val closedActive = decision.clearAttempt && peerDeviceId == targetPeerId
+                if (closedActive) {
+                    disconnectPeerSession()
+                }
+                ServerState.updateRemote { state ->
+                    val updatedList = state.devices.map { rec ->
+                        if (rec.deviceId == peerDeviceId) {
+                            val bestSeen = maxOf(rec.lastSeenAtMs, lastHeartbeatAtMs)
+                            val nextReachability = if (bestSeen > 0L) {
+                                DeviceReachabilityState.LAST_SEEN
+                            } else {
+                                DeviceReachabilityState.OFFLINE
+                            }
+                            rec.copy(
+                                isOnline = false,
+                                lastSeenAtMs = bestSeen,
+                                lastHeartbeatAtMs = maxOf(rec.lastHeartbeatAtMs, lastHeartbeatAtMs),
+                                reachabilityState = nextReachability
+                            )
+                        } else rec
+                    }
+                    state.copy(
+                        devices = updatedList,
+                        connectionStageDetail = if (closedActive) decision.detail else state.connectionStageDetail,
+                        errorMessage = if (closedActive && reason != "bye") decision.detail else state.errorMessage
+                    )
+                }
+                refreshDeviceReachabilityInState()
+            }
         }
         signalingClient?.requestOnlinePeers()
     }
@@ -754,9 +1159,13 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         ServerState.updateRemote {
             it.copy(
                 phase = RemotePhase.RECONNECTING,
+                signalingConnected = false,
+                selectedReachabilityState = DeviceReachabilityState.RECONNECTING,
+                connectionStageDetail = "Signaling reconnect #$attempt: $reason",
                 statusMessage = "Reconnecting signaling (#$attempt): $reason"
             )
         }
+        updateStandbyNotification("Reconnecting signaling (#$attempt)...")
     }
 
     override fun onError(message: String) {
@@ -765,7 +1174,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
 
     override fun onDisconnected() {
         ServerState.updateRemote {
-            it.copy(isStandbyActive = false, phase = RemotePhase.IDLE)
+            it.copy(
+                isStandbyActive = false,
+                signalingConnected = false,
+                phase = RemotePhase.IDLE,
+                selectedReachabilityState = DeviceReachabilityState.OFFLINE
+            )
         }
     }
 
@@ -796,28 +1210,51 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     }
 
     override fun onIceStateChanged(state: PeerConnection.IceConnectionState, selectedPath: String?) {
+        val now = System.currentTimeMillis()
         when (state) {
             PeerConnection.IceConnectionState.CONNECTED,
             PeerConnection.IceConnectionState.COMPLETED -> {
                 connectionTimeoutJob?.cancel()
                 iceRestartJob?.cancel()
+                hasAttemptedIceRestartOnFailure = false
+                reachabilityTracker.onIceState(targetPeerId, connected = true, disconnectedOrFailed = false, nowMs = now)
                 val isRelay = selectedPath?.contains("relay", ignoreCase = true) == true
                 ServerState.updateRemote {
                     it.copy(
                         phase = if (isRelay) RemotePhase.CONNECTED_TURN else RemotePhase.CONNECTED_P2P,
+                        selectedReachabilityState = DeviceReachabilityState.CONNECTED,
                         activeIceCandidateType = selectedPath ?: "p2p",
+                        connectionStageDetail = "WebRTC connected (${selectedPath ?: "p2p"})",
                         errorMessage = "",
                         statusMessage = "Connected (${selectedPath ?: "WebRTC"})"
                     )
                 }
+                refreshDeviceReachabilityInState()
+                updateStandbyNotification("Connected to ${targetPeerId.ifBlank { "peer" }.take(12)}")
+            }
+            PeerConnection.IceConnectionState.CHECKING -> {
+                reachabilityTracker.onSignalingProgress(
+                    peerId = targetPeerId,
+                    stage = DeviceReachabilityTracker.AttemptStage.NEGOTIATING,
+                    nowMs = now
+                )
             }
             PeerConnection.IceConnectionState.DISCONNECTED -> {
+                // Temporary network drop never flips signaling reachability to OFFLINE.
+                reachabilityTracker.onIceState(targetPeerId, connected = false, disconnectedOrFailed = true, nowMs = now)
                 ServerState.updateRemote {
-                    it.copy(phase = RemotePhase.RECONNECTING, statusMessage = "ICE interrupted, attempting recovery...")
+                    it.copy(
+                        phase = RemotePhase.RECONNECTING,
+                        selectedReachabilityState = DeviceReachabilityState.RECONNECTING,
+                        connectionStageDetail = "WebRTC link interrupted — attempting ICE restart...",
+                        statusMessage = "ICE interrupted, attempting recovery..."
+                    )
                 }
+                refreshDeviceReachabilityInState()
                 iceRestartJob?.cancel()
                 iceRestartJob = scope.launch {
-                    delay(4_000L)
+                    delay(2_500L)
+                    signalingClient?.reconnectIfDisconnected()
                     if (isInitiatorRole && targetPeerId.isNotBlank() &&
                         ServerState.state.value.remote.phase == RemotePhase.RECONNECTING
                     ) {
@@ -827,27 +1264,44 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             }
             PeerConnection.IceConnectionState.FAILED -> {
                 iceRestartJob?.cancel()
+                if (isInitiatorRole && !hasAttemptedIceRestartOnFailure && targetPeerId.isNotBlank()) {
+                    hasAttemptedIceRestartOnFailure = true
+                    reachabilityTracker.onIceState(targetPeerId, connected = false, disconnectedOrFailed = true, nowMs = now)
+                    ServerState.updateRemote {
+                        it.copy(
+                            phase = RemotePhase.RECONNECTING,
+                            selectedReachabilityState = DeviceReachabilityState.RECONNECTING,
+                            connectionStageDetail = "ICE path failed — attempting one automatic ICE restart...",
+                            statusMessage = "Retrying WebRTC path..."
+                        )
+                    }
+                    refreshDeviceReachabilityInState()
+                    rtcManager?.createOffer(iceRestart = true)
+                    return
+                }
+                reachabilityTracker.clearAttempt(targetPeerId.ifBlank { null })
+                val turnConfigured = ServerState.state.value.remote.isTurnConfigured
+                val diag = if (turnConfigured) {
+                    "WebRTC ICE failed even with TURN configured. Verify coturn UDP/TCP firewall & Force TURN Relay test."
+                } else {
+                    "WebRTC ICE failed (STUN-only mode). Mobile carrier / strict NAT blocks direct P2P — configure TURN (coturn) on Render."
+                }
                 ServerState.updateRemote {
                     it.copy(
                         phase = RemotePhase.ERROR,
-                        errorMessage = "WebRTC ICE failed. Direct P2P blocked by mobile carrier NAT — add a free TURN relay (Metered/Oracle) in Render or test on Wi-Fi."
+                        connectionStageDetail = diag,
+                        errorMessage = diag
                     )
                 }
+                refreshDeviceReachabilityInState()
             }
             else -> {}
         }
     }
 
     override fun onDataChannelsReady() {
-        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        val battery = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-        val freeBytes = StatFs(Environment.getDataDirectory().path).availableBytes
-        sendControlJson(JSONObject().apply {
-            put("op", "device_status")
-            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-            put("battery", battery)
-            put("freeBytes", freeBytes)
-        })
+        sendDeviceStatusUpdate()
+        flushPendingNotifications()
         if (isInitiatorRole || ServerState.state.value.remote.role == RemoteRole.CONTROLLER) {
             sendControlCommand("list_files", mapOf("category" to "airlink"))
         }
@@ -857,6 +1311,31 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         val json = runCatching { JSONObject(text) }.getOrNull() ?: return
         when (json.optString("op")) {
             "ping" -> sendControlJson(JSONObject().put("op", "pong").put("ts", json.optLong("ts")))
+
+            "device_status" -> {
+                ServerState.updateRemote {
+                    it.copy(
+                        childNotificationSyncSupported = if (json.has("notificationSyncSupported")) {
+                            json.optBoolean("notificationSyncSupported", false)
+                        } else it.childNotificationSyncSupported,
+                        childNotificationSyncEnabled = json.optBoolean(
+                            "notificationSyncEnabled",
+                            it.childNotificationSyncEnabled
+                        ),
+                        childNotificationListenerConnected = json.optBoolean(
+                            "notificationListenerConnected",
+                            it.childNotificationListenerConnected
+                        ),
+                        childAudioStandbyActive = json.optBoolean(
+                            "audioStandbyActive",
+                            it.childAudioStandbyActive
+                        ),
+                        isScreenMirrorArmed = if (json.has("screenMirrorArmed")) {
+                            json.optBoolean("screenMirrorArmed", it.isScreenMirrorArmed)
+                        } else it.isScreenMirrorArmed
+                    )
+                }
+            }
 
             // File management
             "list_files" -> {
@@ -1003,7 +1482,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 val hasMicPerm = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
                 // SYSTEM_ALERT_WINDOW never authorizes background camera/mic FGS on Android 14-16.
-                val foregroundEligible = isAppInForeground || RemoteCameraService.isRunning
+                // Crucial separation: a running MICROPHONE FGS must NEVER unlock CAMERA FGS from background.
+                val foregroundEligible = isAppInForeground || RemoteCameraService.hasCameraFgs
                 val decision = ChildAuthorizationPolicy.evaluateCameraRequest(
                     config = childAuth,
                     frontCamera = pendingCameraFront,
@@ -1095,7 +1575,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 val childAuth = childAuthStore.load()
                 val hasMicPerm = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
-                val foregroundEligible = isAppInForeground || RemoteCameraService.isRunning
+                val foregroundEligible = isAppInForeground || RemoteCameraService.hasMicrophoneFgs
                 val decision = ChildAuthorizationPolicy.evaluateAudioOnlyRequest(
                     config = childAuth,
                     hasMicPermission = hasMicPerm,
@@ -1118,15 +1598,24 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                         }
                     )
                 } catch (ex: Exception) {
-                    val msg = "Android restricted background microphone start; open AirLink on child device (${ex.message})."
+                    val msg = "Android restricted background microphone start; enable Audio Standby while AirLink is open on Child (${ex.message})."
                     auditStore.record("AUDIO_FGS_BLOCKED", msg)
                     showForegroundActionNotification("Open AirLink to Start Microphone", msg)
                     reportAudioRejected(msg)
                 }
             }
             "stop_audio_view" -> {
-                stopService(Intent(applicationContext, RemoteCameraService::class.java))
-                rtcManager?.stopAudioTrackOnly()
+                if (RemoteCameraService.isAudioStandbyActive) {
+                    ContextCompat.startForegroundService(
+                        applicationContext,
+                        Intent(applicationContext, RemoteCameraService::class.java).apply {
+                            action = RemoteCameraService.ACTION_DOWNGRADE_TO_AUDIO_STANDBY
+                        }
+                    )
+                } else {
+                    stopService(Intent(applicationContext, RemoteCameraService::class.java))
+                    rtcManager?.stopAudioTrackOnly()
+                }
                 ServerState.updateRemote { it.copy(isRemoteAudioOnlyActive = false, isCameraAudioEnabled = false) }
                 sendControlJson(JSONObject().apply {
                     put("op", "audio_view_status")
@@ -1228,10 +1717,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                     app = json.optString("app"),
                     title = json.optString("title"),
                     text = json.optString("text"),
-                    timestamp = json.optLong("timestamp", System.currentTimeMillis())
+                    timestamp = json.optLong("timestamp", System.currentTimeMillis()),
+                    packageName = json.optString("packageName", ""),
+                    key = json.optString("key", "")
                 )
                 ServerState.updateRemote {
-                    it.copy(remoteNotifications = (listOf(notif) + it.remoteNotifications).take(40))
+                    it.copy(remoteNotifications = NotificationOutbox.mergeIncoming(it.remoteNotifications, notif))
                 }
             }
         }
@@ -1253,6 +1744,17 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             ServerState.updateRemote {
                 if (it.isRemoteCameraActive) it else it.copy(isRemoteScreenActive = true)
             }
+        }
+    }
+
+    override fun onRemoteAudioTrack(track: AudioTrack?) {
+        if (track != null) {
+            val state = ServerState.state.value.remote
+            val chosen = audioRouter?.applyRoute(state.audioOutputRoute)?.wireValue ?: state.audioOutputRoute
+            rtcManager?.setRemoteAudioMuted(state.isRemoteAudioMuted)
+            ServerState.updateRemote { it.copy(audioOutputRoute = chosen) }
+        } else {
+            audioRouter?.release()
         }
     }
 
@@ -1281,6 +1783,8 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         connectionTimeoutJob?.cancel()
         iceRestartJob?.cancel()
         notifJob?.cancel()
+        notifListenerJob?.cancel()
+        audioRouter?.release()
         // Keep owner-enabled Mode B (CONTINUOUS) capture independent of temporary signaling restarts;
         // explicit Stop / Revoke / Sign Out / TaskRemoval / system onStop still tear down Mode B.
         RemoteScreenShareService.stopIfStandardMode(applicationContext)
@@ -1477,6 +1981,9 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 put("cameraAudio", false)
                 put("reason", reason)
             })
+            if (!RemoteCameraService.isAudioStandbyActive) {
+                activeInstance?.let { it.stopService(Intent(it, RemoteCameraService::class.java)) }
+            }
         }
 
         fun attachCameraForRemoteView(front: Boolean, includeAudio: Boolean, resolution: String) {
@@ -1514,6 +2021,9 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 put("op", "camera_view_status")
                 put("active", false)
             })
+            if (ServerState.state.value.remote.role == RemoteRole.MANAGED) {
+                activeInstance?.sendDeviceStatusUpdate()
+            }
         }
 
         fun reportCameraRejected(reason: String) {
@@ -1523,6 +2033,18 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 put("active", false)
                 put("reason", reason)
             })
+            if (RemoteCameraService.isAudioStandbyActive) {
+                activeInstance?.let {
+                    ContextCompat.startForegroundService(
+                        it,
+                        Intent(it, RemoteCameraService::class.java).apply {
+                            action = RemoteCameraService.ACTION_DOWNGRADE_TO_AUDIO_STANDBY
+                        }
+                    )
+                }
+            } else {
+                activeInstance?.let { it.stopService(Intent(it, RemoteCameraService::class.java)) }
+            }
         }
     }
 }

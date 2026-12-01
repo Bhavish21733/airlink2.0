@@ -61,6 +61,7 @@ export function createSignalingServer({
   const peerSessions = new Map();
   // Active peer links: deviceId -> Set<peerDeviceId> so disconnects trigger peer-offline alerts
   const activePeers = new Map();
+  let nextPresenceEpoch = 1;
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -346,6 +347,9 @@ export function createSignalingServer({
 
     ws.on("pong", () => {
       ws.isAlive = true;
+      if (session) {
+        session.lastHeartbeatAtMs = nowFn();
+      }
     });
 
     ws.on("message", async (raw) => {
@@ -406,19 +410,26 @@ export function createSignalingServer({
             ws.close(4403, "Forbidden deviceId");
             return;
           }
-          if (existing && existing.ws !== ws) {
-            existing.ws.close(4409, "Replaced by new connection");
-          }
-
+          const now = nowFn();
+          const presenceEpoch = nextPresenceEpoch++;
           session = {
             uid: verifiedUser.uid,
             deviceId,
             clientType,
             role,
             deviceName: String(msg.deviceName || registered.deviceName || deviceId).slice(0, 64),
+            supportsPresenceEvents: Boolean(msg.supportsPresenceEvents),
+            connectedAtMs: now,
+            lastHeartbeatAtMs: now,
+            presenceEpoch,
             ws
           };
           sessions.set(deviceId, session);
+          if (existing && existing.ws !== ws) {
+            existing.ws.superseded = true;
+            existing.ws.closeReason = "superseded";
+            existing.ws.close(4409, "Replaced by new connection");
+          }
 
           const iceConfig = buildIceConfig({
             uid: session.uid,
@@ -438,7 +449,21 @@ export function createSignalingServer({
             deviceId: session.deviceId,
             clientType: session.clientType,
             role: session.role,
+            presenceEpoch: session.presenceEpoch,
+            serverNowMs: now,
             iceConfig
+          });
+
+          void broadcastPresenceEvent(sessions, pairingStore, session, {
+            type: "peer-online",
+            deviceId: session.deviceId,
+            deviceName: session.deviceName,
+            clientType: session.clientType,
+            role: session.role,
+            lastHeartbeatAtMs: session.lastHeartbeatAtMs,
+            connectedAtMs: session.connectedAtMs,
+            presenceEpoch: session.presenceEpoch,
+            ts: now
           });
         } catch {
           sendWs(ws, { type: "error", code: 4401, error: "Invalid Firebase token." });
@@ -453,8 +478,15 @@ export function createSignalingServer({
         return;
       }
 
+      session.lastHeartbeatAtMs = nowFn();
+      ws.isAlive = true;
+
       if (msg.type === "ping") {
-        sendWs(ws, { type: "pong", ts: nowFn() });
+        sendWs(ws, {
+          type: "pong",
+          ts: session.lastHeartbeatAtMs,
+          heartbeatAtMs: session.lastHeartbeatAtMs
+        });
         return;
       }
 
@@ -473,11 +505,14 @@ export function createSignalingServer({
               deviceId: candidate.deviceId,
               deviceName: candidate.deviceName,
               clientType: candidate.clientType,
-              role: candidate.role
+              role: candidate.role,
+              lastHeartbeatAtMs: candidate.lastHeartbeatAtMs,
+              connectedAtMs: candidate.connectedAtMs,
+              presenceEpoch: candidate.presenceEpoch
             });
           }
         }
-        sendWs(ws, { type: "online-peers", peers });
+        sendWs(ws, { type: "online-peers", peers, serverNowMs: nowFn() });
         return;
       }
 
@@ -494,7 +529,13 @@ export function createSignalingServer({
 
       const targetSession = sessions.get(toDeviceId);
       if (!targetSession) {
-        sendWs(ws, { type: "peer-offline", deviceId: toDeviceId });
+        sendWs(ws, {
+          type: "peer-offline",
+          deviceId: toDeviceId,
+          reason: "target_not_connected",
+          sessionId: typeof msg.sessionId === "string" ? msg.sessionId : undefined,
+          ts: nowFn()
+        });
         return;
       }
 
@@ -626,34 +667,76 @@ export function createSignalingServer({
 
     ws.on("close", () => {
       clearTimeout(authTimer);
-      if (!session) return;
+      if (!session || ws.superseded) return;
       const current = sessions.get(session.deviceId);
       if (current && current.ws === ws) {
+        const closedAtMs = nowFn();
+        const closeReason = ws.closeReason || "socket_closed";
+        const activeSessionIdsForPeer = new Map();
+        for (const ps of peerSessions.values()) {
+          if (ps.controllerDeviceId === session.deviceId) {
+            activeSessionIdsForPeer.set(ps.managedDeviceId, ps.sessionId);
+          } else if (ps.managedDeviceId === session.deviceId) {
+            activeSessionIdsForPeer.set(ps.controllerDeviceId, ps.sessionId);
+          }
+        }
         sessions.delete(session.deviceId);
         removePeerSessionsForDevice(peerSessions, session.deviceId);
+        const notifiedIds = new Set();
         const linked = activePeers.get(session.deviceId);
         if (linked) {
           for (const peerId of linked) {
             const peer = sessions.get(peerId);
             if (peer) {
-              sendWs(peer.ws, { type: "peer-offline", deviceId: session.deviceId });
+              notifiedIds.add(peerId);
+              sendWs(peer.ws, {
+                type: "peer-offline",
+                deviceId: session.deviceId,
+                reason: closeReason,
+                lastHeartbeatAtMs: session.lastHeartbeatAtMs,
+                presenceEpoch: session.presenceEpoch,
+                sessionId: activeSessionIdsForPeer.get(peerId) || undefined,
+                ts: closedAtMs
+              });
             }
             activePeers.get(peerId)?.delete(session.deviceId);
           }
           activePeers.delete(session.deviceId);
         }
+        void broadcastPresenceEvent(
+          sessions,
+          pairingStore,
+          session,
+          {
+            type: "peer-offline",
+            deviceId: session.deviceId,
+            reason: closeReason,
+            lastHeartbeatAtMs: session.lastHeartbeatAtMs,
+            presenceEpoch: session.presenceEpoch,
+            ts: closedAtMs
+          },
+          notifiedIds
+        );
       }
     });
   });
 
   const heartbeatTimer = setInterval(() => {
+    const now = nowFn();
     for (const client of wss.clients) {
       if (client.isAlive === false) {
+        client.closeReason = "heartbeat_timeout";
         client.terminate();
         continue;
       }
       client.isAlive = false;
       client.ping();
+    }
+    for (const active of sessions.values()) {
+      if (config.heartbeatTimeoutMs > 0 && now - active.lastHeartbeatAtMs > config.heartbeatTimeoutMs) {
+        active.ws.closeReason = "heartbeat_timeout";
+        active.ws.terminate();
+      }
     }
   }, config.heartbeatIntervalMs);
   heartbeatTimer.unref();
@@ -731,6 +814,33 @@ function trackPeerLink(map, a, b) {
 function unlinkPeers(map, a, b) {
   map.get(a)?.delete(b);
   map.get(b)?.delete(a);
+}
+
+async function broadcastPresenceEvent(sessions, pairingStore, sourceSession, payload, excludeDeviceIds = new Set()) {
+  for (const candidate of sessions.values()) {
+    if (!candidate.supportsPresenceEvents) continue;
+    if (candidate.deviceId === sourceSession.deviceId) continue;
+    if (excludeDeviceIds.has(candidate.deviceId)) continue;
+    const candidateAsController = candidate.role === "controller" && sourceSession.role === "managed";
+    const ok = await pairingStore.canRelay(
+      candidateAsController || candidate.role !== "managed"
+        ? {
+            uid: candidate.uid,
+            fromDeviceId: candidate.deviceId,
+            toDeviceId: sourceSession.deviceId,
+            peerUid: sourceSession.uid
+          }
+        : {
+            uid: sourceSession.uid,
+            fromDeviceId: sourceSession.deviceId,
+            toDeviceId: candidate.deviceId,
+            peerUid: candidate.uid
+          }
+    );
+    if (ok) {
+      sendWs(candidate.ws, payload);
+    }
+  }
 }
 
 function sendWs(ws, data) {

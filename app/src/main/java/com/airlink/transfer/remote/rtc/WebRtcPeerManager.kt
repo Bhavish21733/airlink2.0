@@ -47,6 +47,7 @@ class WebRtcPeerManager(
         fun onFileTextMessage(text: String)
         fun onFileBinaryMessage(bytes: ByteArray)
         fun onRemoteVideoTrack(track: VideoTrack?)
+        fun onRemoteAudioTrack(track: AudioTrack?) {}
         fun onDataChannelsReady()
         fun onScreenCaptureStopped()
         fun onCameraSwitched(isFront: Boolean)
@@ -74,9 +75,12 @@ class WebRtcPeerManager(
     private var audioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
     private var localAudioSender: RtpSender? = null
+    private var remoteAudioTrack: AudioTrack? = null
 
     @Volatile
     private var isFrontCamera = false
+    @Volatile
+    private var isRemoteAudioMuted = false
 
     init {
         initFactory()
@@ -165,8 +169,17 @@ class WebRtcPeerManager(
             override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
                 if (!negotiation.isActiveGeneration(generation)) return
                 val track = receiver?.track()
-                if (track is VideoTrack) {
-                    listener.onRemoteVideoTrack(track)
+                when (track) {
+                    is VideoTrack -> listener.onRemoteVideoTrack(track)
+                    is AudioTrack -> {
+                        remoteAudioTrack = track
+                        val muted = isRemoteAudioMuted
+                        runCatching {
+                            track.setEnabled(!muted)
+                            track.setVolume(if (muted) 0.0 else 1.0)
+                        }
+                        listener.onRemoteAudioTrack(track)
+                    }
                 }
             }
         })
@@ -519,8 +532,17 @@ class WebRtcPeerManager(
 
             val helper = SurfaceTextureHelper.create("AirLinkCameraCapture", eglContext)
             val source = f.createVideoSource(false)
-            capturer.initialize(helper, context.applicationContext, source.capturerObserver)
-            capturer.startCapture(width, height, fps)
+            try {
+                capturer.initialize(helper, context.applicationContext, source.capturerObserver)
+                capturer.startCapture(width, height, fps)
+            } catch (ex: Exception) {
+                runCatching { capturer.stopCapture() }
+                runCatching { capturer.dispose() }
+                runCatching { source.dispose() }
+                runCatching { helper.dispose() }
+                listener.onError("Camera unavailable or already in use by another app (${ex.message ?: "hardware busy"}).")
+                return false
+            }
 
             val track = f.createVideoTrack("airlink_cam", source)
             track.setEnabled(true)
@@ -546,14 +568,28 @@ class WebRtcPeerManager(
         val pc = peerConnection ?: return false
         val f = factory ?: return false
 
-        synchronized(mediaLock) {
-            detachVideoResourcesLocked(endRemoteScreenView = true)
-            detachAudioResourcesLocked()
-            attachCleanAudioTrackLocked(pc, f, "airlink_audio_only")
+        try {
+            synchronized(mediaLock) {
+                detachVideoResourcesLocked(endRemoteScreenView = true)
+                detachAudioResourcesLocked()
+                attachCleanAudioTrackLocked(pc, f, "airlink_audio_only")
+            }
+        } catch (ex: Exception) {
+            synchronized(mediaLock) { detachAudioResourcesLocked() }
+            listener.onError("Unable to open microphone audio track (${ex.message ?: "microphone busy"}).")
+            return false
         }
 
         requestOfferLocked(currentGeneration, iceRestart = false)
         return true
+    }
+
+    fun setRemoteAudioMuted(muted: Boolean) {
+        isRemoteAudioMuted = muted
+        runCatching {
+            remoteAudioTrack?.setEnabled(!muted)
+            remoteAudioTrack?.setVolume(if (muted) 0.0 else 1.0)
+        }
     }
 
     fun stopAudioTrackOnly() {
@@ -774,6 +810,8 @@ class WebRtcPeerManager(
             detachVideoResourcesLocked(endRemoteScreenView = false)
             detachAudioResourcesLocked()
         }
+        remoteAudioTrack = null
+        listener.onRemoteAudioTrack(null)
 
         runCatching { controlChannel?.unregisterObserver() }
         runCatching { fileChannel?.unregisterObserver() }

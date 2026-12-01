@@ -1,11 +1,25 @@
-# AirLink 2.0 — WebRTC, MediaProjection & Signaling Reliability Report (`v1.0.28`)
+# AirLink 2.0 — WebRTC, MediaProjection, Audio & Signaling Reliability Report (`v1.0.29`)
 
-**Branch:** `audit/hardening-v1.0.28`  
+**Branch:** `audit/reliability-v1.0.29` (from `audit/hardening-v1.0.28` @ `376f50b`)  
 **Baseline:** `61fa188825366436023520270c8e375125c77f93` (`v1.0.27`)
 
 ---
 
-## 1. Hardened Component Summary
+## 0. Reliability Upgrades Added in `v1.0.29`
+
+1. **Separated Device Presence & Attempt Lifecycle (`DeviceReachabilityTracker.kt`, `SignalingClient.kt`, `server.js`):**
+   - `server.js` tracks `connectedAtMs`, `lastHeartbeatAtMs`, and monotonic `presenceEpoch` per WS session; closes superseded sockets after updating `sessions` so roaming (Wi-Fi <-> Cellular) never emits stale `peer-offline` events; pushes `peer-online` immediately to `supportsPresenceEvents: true` controllers; and distinguishes `reason: "target_not_connected"` (during wake) from `"socket_closed"` and `"heartbeat_timeout"`.
+   - `RemoteSessionService.kt` replaces the fixed `25_000L` timeout with stage-aware timeouts (`55_000L` wake covering Render cold start + FCM push, `35_000L` negotiation reset on SDP/ICE progress, `25_000L` reconnect grace) and keeps device reachability in `RECONNECTING` (`createOffer(iceRestart = true)`) across temporary ICE drops.
+2. **One-Way Audio Playback Routing & Camera Hardware Error Guard (`WebRtcPeerManager.kt`, `RemoteAudioRouter.kt`, `RemoteCameraService.kt`):**
+   - `onAddTrack` handles remote `AudioTrack` (`setEnabled`, volume control, `onRemoteAudioTrack` callback), and `RemoteAudioRouter` configures `AudioManager.MODE_IN_COMMUNICATION` defaulting to Speakerphone (`setCommunicationDevice` on Android 12+, `isSpeakerphoneOn` on API <31) with Earpiece/Bluetooth headset & Mute switching plus clean teardown.
+   - `RemoteCameraService` tracks `hasCameraFgs` and `hasMicrophoneFgs` strictly separately and supports explicit owner-armed `ACTION_START_AUDIO_STANDBY` (captures zero audio until `request_audio_view`; downgrades cleanly via `ACTION_DOWNGRADE_TO_AUDIO_STANDBY` on `stop_audio_view`).
+   - `startCameraTrack` and `startAudioOnlyTrack` catch `CameraAccessException` / hardware busy errors cleanly, releasing `SurfaceTextureHelper`/`VideoSource`/`CameraVideoCapturer` and freeing FGS state.
+3. **Notification Queueing & Diagnostics (`NotificationOutbox.kt`, `DiagnosticLogFormatter.kt`):**
+   - Buffered offline notifications (`maxQueued = 50`) flushed in order on `onDataChannelsReady()` with key/window deduplication; redacted diagnostic copy strips Bearer tokens, URL token queries, emails, UIDs, and SDP ICE passwords.
+
+---
+
+## 1. Hardened Component Summary (`v1.0.28` + `v1.0.29`)
 
 1. **MediaProjection Single-`VirtualDisplay` Architecture (`RemoteScreenShareService.kt`, `ProjectionLifecycleManager.kt`):**
    - Corrected the prior `ReusableProjectionCapturer` lifecycle defect where `VirtualDisplay` could be released and recreated repeatedly on the same `MediaProjection` token (which fails on Android 14–16).

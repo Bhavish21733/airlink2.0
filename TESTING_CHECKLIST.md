@@ -1,10 +1,10 @@
-# AirLink Testing & Release Gate Checklist
+# AirLink Testing & Release Gate Checklist (`v1.0.29`)
 
 > **Strict Gate:** Remote connectivity is **incomplete** until real Android devices connect across separate mobile networks and pass every real-device check below.
 
 ---
 
-## 1. Automated Backend Tests (Local Node.js — Verified 10/10)
+## 1. Automated Backend Tests (Local Node.js — Verified 12/12 on `v1.0.29`)
 - [x] `GET /healthz` returns `200 OK`
 - [x] `GET /api/ice-config` enforces auth (`401`) and returns STUN + short-lived HMAC-SHA1 TURN credentials (`turnConfigured`, `turnMode`)
 - [x] `POST /api/pairing/create` generates 8-char single-use, time-limited pairing code
@@ -12,11 +12,13 @@
 - [x] WSS rejects unauthenticated connections / timeouts (`4401`), unregistered/revoked devices (`4403`), and cross-UID device hijack (`4403`)
 - [x] Same-UID `canRelay` enforces complementary roles (`controller <-> managed`), `allowedControllerIds`, and explicit `sessionId` state machine
 - [x] WSS relays `session-request`, `session-accept`, `offer`, `answer`, `ice-candidate`, `bye` for both `web` and `android` controllers
-- [x] Disconnect emits `peer-offline` to linked peer and reconnect restores `online-peers` + new `sessionId` cleanly
+- [x] Opted-in `peer-online` push notifications, `presenceEpoch` ordering, superseded-socket stale-offline suppression, `target_not_connected` distinction, and `heartbeat_timeout` expiry (`node --test test/*.test.js` -> **12/12 passed**)
 - [x] `POST /api/pairing/revoke` cancels grants, marks same-UID target `revoked`, emits `session-revoked`, and blocks future auth/relay
 - [x] `POST /api/billing/verify` enforces inputs and honestly reports `501` without Play service account credentials
 
-## 2. Build, Lint, Manifest Audit, DEX Audit & Unit Tests (CI Run #33 / 46595979437 baseline)
+## 2. Build, Lint, Manifest Audit, DEX Audit & Unit Tests
+- [x] `v1.0.28` baseline passed all Gradle checks in CI Run #35 (`46615366896`); `v1.0.29` CI build pending push of `audit/reliability-v1.0.29`
+- [ ] `v1.0.29` `testSideloadDebugUnitTest` + `testPlayDebugUnitTest` (includes `ReliabilityHardeningTest`) + `lintPlayRelease` + `lintSideloadRelease` + 4 APKs/AAB & manifest/DEX/signature audits pass on GitHub Actions
 - [x] `gradle testSideloadDebugUnitTest testPlayDebugUnitTest` passes (`ProjectionLifecycleTest`, `NegotiationControllerTest`, `FileTransferCoordinatorTest`, `SecurityAndPolicyTest`, `LocalConnectionCodeTest`, `NotificationPrivacyFilterTest`, `RemoteProtocolTest`)
 - [x] `gradle lintPlayRelease lintSideloadRelease assembleSideloadDebug assemblePlayDebug assemblePlayRelease bundlePlayRelease assembleSideloadRelease` passes R8, `apksigner verify`, and 4-variant merged-manifest FGS type/permission audits (`compileSdk = 36`, `targetSdk = 36`)
 - [x] `aapt2` + DEX bytecode audits confirm `app-sideload-release.apk` (`com.airlink.transfer.sideload`) has zero `NotificationSyncService`, `NotificationListenerService`, `enabled_notification_listeners`, `BIND_NOTIFICATION_LISTENER_SERVICE`, `READ_SMS`, `RECEIVE_SMS`, or `AccessibilityService` hooks

@@ -17,8 +17,8 @@ jobs:
       FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID || 'the-super-pro' }}
       FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID || '1:296505274330:android:a49f017a8f02dc166b5ae3' }}
       FIREBASE_WEB_API_KEY: ${{ secrets.FIREBASE_WEB_API_KEY }}
-      AIRLINK_VERSION_NAME: ${{ github.ref == 'refs/heads/main' && '' || '1.0.28' }}
-      ARTIFACT_PREFIX: ${{ github.ref == 'refs/heads/main' && 'AirLink' || format('AirLink-v1.0.28-run{0}', github.run_number) }}
+      AIRLINK_VERSION_NAME: ${{ github.ref == 'refs/heads/main' && '' || '1.0.29' }}
+      ARTIFACT_PREFIX: ${{ github.ref == 'refs/heads/main' && 'AirLink' || format('AirLink-v1.0.29-run{0}', github.run_number) }}
 
     steps:
       - name: Checkout repository

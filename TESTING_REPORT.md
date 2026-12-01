@@ -1,11 +1,20 @@
-# AirLink Testing Report (`v1.0.28`)
+# AirLink Testing Report (`v1.0.29`)
 
 **Report Date:** 2026-12-01  
-**Repository:** `https://github.com/Bhavish21733/airlink2.0` (`audit/hardening-v1.0.28`; `main` preserved at `61fa188825366436023520270c8e375125c77f93`)
+**Repository:** `https://github.com/Bhavish21733/airlink2.0` (`audit/reliability-v1.0.29`; `main` preserved at `61fa188825366436023520270c8e375125c77f93`, `audit/hardening-v1.0.28` preserved at `376f50bf96210d5bd40944661e3013112e8c0234`)
 
 ---
 
 ## 1. Executed & Observed Automated Checks & Builds
+
+| Area | Command / Tool | Result | Scope & Exact Observed Details |
+| :--- | :--- | :--- | :--- |
+| **Signaling Backend (`backend/signaling/`)** | `npm test` (`node --test test/*.test.js`) | **Passed (12/12 tests on `v1.0.29`)** | Verified HMAC-SHA1 TURN credentials, `/healthz`, `/api/ice-config`, pairing TTL/reuse/rate-limiting, WSS auth & cross-UID hijack block, Web & Android relay, FCM wake reporting, `/api/pairing/revoke`, same-UID device registration, fail-closed `restrictAllowedControllers` empty allowlist, `peer-online` push, superseded-socket stale-offline suppression, `target_not_connected` distinction, and `heartbeat_timeout`. |
+| **JavaScript Syntax Checks** | `node --check src/config.js`, `src/server.js`, `test/signaling.test.js`, `../../remote-web/remote.js` | **Passed** | Zero syntax errors across backend and web remote client. |
+| **`v1.0.29` Android CI Build, Unit Tests & Audits** | GitHub Actions (`audit/reliability-v1.0.29`) | **Pending push & CI completion** | Will run `testSideloadDebugUnitTest` (incl. `ReliabilityHardeningTest`), `testPlayDebugUnitTest`, `lintPlayRelease`, `lintSideloadRelease`, all 4 APK/AAB builds, and 4-variant manifest/DEX/signature audits. |
+| **Prior `v1.0.28` Hardening Baseline (CI Run #35)** | GitHub Actions Run [`46615366896`](https://github.com/Bhavish21733/airlink2.0/actions/runs/46615366896) (`376f50b`) | **Passed (`9m 13s`)** | Preserved reference baseline for `v1.0.28` multi-variant APKs, release AAB, manifest audit, and unit tests. |
+
+## 2. Prior `v1.0.28` Artifact Baseline (`46595979437` / `46615366896`)
 
 | Area | Command / Tool | Result | Scope & Exact Observed Details |
 | :--- | :--- | :--- | :--- |

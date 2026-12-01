@@ -42,8 +42,8 @@ android {
         applicationId = "com.airlink.transfer"
         minSdk = 26
         targetSdk = 36
-        versionCode = maxOf(ciRunNumber, 28)
-        versionName = explicitVersionName ?: "1.0.${maxOf(ciRunNumber, 28)}"
+        versionCode = maxOf(ciRunNumber, 29)
+        versionName = explicitVersionName ?: "1.0.${maxOf(ciRunNumber, 29)}"
 
         buildConfigField("String", "REMOTE_SIGNALING_WSS_URL", "\"${remoteProp("REMOTE_SIGNALING_WSS_URL")}\"")
         buildConfigField("String", "REMOTE_API_BASE_URL", "\"${remoteProp("REMOTE_API_BASE_URL")}\"")
