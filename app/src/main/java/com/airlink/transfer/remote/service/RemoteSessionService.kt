@@ -2,6 +2,7 @@ package com.airlink.transfer.remote.service
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -22,6 +23,7 @@ import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.StatFs
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.work.Constraints
@@ -2023,6 +2025,33 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             put("active", true)
             put("front", isFront)
         })
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val remotePrefs = getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
+        val optedIn = remotePrefs.getBoolean("standby_opted_in", false)
+        val paused = childAuthStore.load().remoteAccessPaused
+        if (optedIn && !paused && checkBatteryOptimizationIgnored()) {
+            // Schedule a short recovery alarm so OEMs that kill tasks on swipe-away restore standby cleanly.
+            runCatching {
+                val restartIntent = Intent(applicationContext, RemoteSessionService::class.java).apply {
+                    action = ACTION_START_STANDBY
+                }
+                val pi = PendingIntent.getForegroundService(
+                    applicationContext,
+                    3099,
+                    restartIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                am?.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + 2_000L,
+                    pi
+                )
+            }
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {

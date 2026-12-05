@@ -82,6 +82,7 @@
             android:name="com.airlink.transfer.remote.service.RemoteSessionService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
 
         <service
@@ -94,6 +95,7 @@
             android:name="com.airlink.transfer.remote.service.RemoteCameraService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="camera|microphone" />
 
         <service

@@ -5,7 +5,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.airlink.transfer.MainActivity
@@ -87,6 +89,19 @@ class StandbySyncWorker(
             )
             if (NotificationSyncService.isEnabled(applicationContext) && !NotificationSyncService.listenerConnected.value) {
                 NotificationSyncService.requestRebindIfPermitted(applicationContext)
+            }
+            val standbyOptedIn = remotePrefs.getBoolean("standby_opted_in", false)
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val batteryExempt = pm?.isIgnoringBatteryOptimizations(applicationContext.packageName) == true
+            if (standbyOptedIn && !paused && batteryExempt && RemoteSessionService.activeInstance == null) {
+                runCatching {
+                    ContextCompat.startForegroundService(
+                        applicationContext,
+                        Intent(applicationContext, RemoteSessionService::class.java).apply {
+                            action = RemoteSessionService.ACTION_START_STANDBY
+                        }
+                    )
+                }
             }
         }
 

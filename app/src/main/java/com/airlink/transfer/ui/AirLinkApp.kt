@@ -1168,7 +1168,14 @@ private fun ChildProtectedSetupScreen(
                             }
                         }
                         PermissionCheckLine("3. Battery Exemption (Unrestricted)", hasBattery) {
-                            runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                            val appDetails = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null)
+                            )
+                            runCatching { context.startActivity(appDetails) }
+                                .onFailure {
+                                    runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                                }
                         }
                         Text(
                             "Tip: Choose 'While using the app' (not 'Only this time') for Mic so Android remembers it. " +
