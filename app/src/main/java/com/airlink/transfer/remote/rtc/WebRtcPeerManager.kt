@@ -2,6 +2,7 @@ package com.airlink.transfer.remote.rtc
 
 import android.content.Context
 import android.content.Intent
+import android.media.MediaRecorder
 import com.airlink.transfer.remote.model.IceTransportMode
 import com.airlink.transfer.remote.service.RemoteScreenShareService
 import org.webrtc.AudioSource
@@ -81,6 +82,8 @@ class WebRtcPeerManager(
     private var isFrontCamera = false
     @Volatile
     private var isRemoteAudioMuted = false
+    @Volatile
+    private var remoteAudioGain: Double = 2.0
 
     init {
         initFactory()
@@ -91,9 +94,45 @@ class WebRtcPeerManager(
             PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
                 .createInitializationOptions()
         )
+        val audioRecordErrorCallback = object : JavaAudioDeviceModule.AudioRecordErrorCallback {
+            override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
+                listener.onError("Microphone init error: ${errorMessage ?: "unknown"}")
+            }
+
+            override fun onWebRtcAudioRecordStartError(
+                errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
+                errorMessage: String?
+            ) {
+                listener.onError("Microphone start blocked/busy: ${errorMessage ?: errorCode?.name ?: "unknown"}")
+            }
+
+            override fun onWebRtcAudioRecordError(errorMessage: String?) {
+                listener.onError("Microphone recording error: ${errorMessage ?: "unknown"}")
+            }
+        }
+        val audioTrackErrorCallback = object : JavaAudioDeviceModule.AudioTrackErrorCallback {
+            override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
+                listener.onError("Audio playback init error: ${errorMessage ?: "unknown"}")
+            }
+
+            override fun onWebRtcAudioTrackStartError(
+                errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
+                errorMessage: String?
+            ) {
+                listener.onError("Audio playback start error: ${errorMessage ?: errorCode?.name ?: "unknown"}")
+            }
+
+            override fun onWebRtcAudioTrackError(errorMessage: String?) {
+                listener.onError("Audio playback error: ${errorMessage ?: "unknown"}")
+            }
+        }
         val audioModule = JavaAudioDeviceModule.builder(context.applicationContext)
-            .setUseHardwareAcousticEchoCanceler(true)
+            .setAudioSource(MediaRecorder.AudioSource.MIC)
+            .setSampleRate(48000)
+            .setUseHardwareAcousticEchoCanceler(false)
             .setUseHardwareNoiseSuppressor(true)
+            .setAudioRecordErrorCallback(audioRecordErrorCallback)
+            .setAudioTrackErrorCallback(audioTrackErrorCallback)
             .createAudioDeviceModule()
 
         factory = PeerConnectionFactory.builder()
@@ -176,7 +215,7 @@ class WebRtcPeerManager(
                         val muted = isRemoteAudioMuted
                         runCatching {
                             track.setEnabled(!muted)
-                            track.setVolume(if (muted) 0.0 else 1.0)
+                            track.setVolume(if (muted) 0.0 else remoteAudioGain)
                         }
                         listener.onRemoteAudioTrack(track)
                     }
@@ -588,7 +627,15 @@ class WebRtcPeerManager(
         isRemoteAudioMuted = muted
         runCatching {
             remoteAudioTrack?.setEnabled(!muted)
-            remoteAudioTrack?.setVolume(if (muted) 0.0 else 1.0)
+            remoteAudioTrack?.setVolume(if (muted) 0.0 else remoteAudioGain)
+        }
+    }
+
+    fun setRemoteAudioGain(gain: Float) {
+        val clamped = gain.toDouble().coerceIn(0.5, 4.0)
+        remoteAudioGain = clamped
+        if (!isRemoteAudioMuted) {
+            runCatching { remoteAudioTrack?.setVolume(clamped) }
         }
     }
 
@@ -631,9 +678,10 @@ class WebRtcPeerManager(
 
     private fun attachCleanAudioTrackLocked(pc: PeerConnection, f: PeerConnectionFactory, streamId: String) {
         val constraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
         }
         val aSource = f.createAudioSource(constraints)
         val aTrack = f.createAudioTrack("airlink_audio", aSource)
@@ -641,6 +689,7 @@ class WebRtcPeerManager(
         audioSource = aSource
         localAudioTrack = aTrack
         localAudioSender = pc.addTrack(aTrack, listOf(streamId))
+        applyMaxBitrate(localAudioSender, 64_000)
     }
 
     fun switchCamera() {

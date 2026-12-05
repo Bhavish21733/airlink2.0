@@ -120,6 +120,22 @@ data class AuditLogEntry(
     val detail: String
 )
 
+data class SyncedCallRecord(
+    val id: String,
+    val name: String,
+    val number: String,
+    val type: String, // "INCOMING", "OUTGOING", "MISSED", "REJECTED", "BLOCKED", "VOICEMAIL", "UNKNOWN"
+    val durationSeconds: Long,
+    val timestamp: Long
+)
+
+data class ChildCallState(
+    val state: String = "IDLE", // "IDLE", "RINGING", "IN_CALL"
+    val number: String = "",
+    val name: String = "",
+    val updatedAtMs: Long = 0L
+)
+
 data class RemoteUiState(
     val isFirebaseConfigured: Boolean = false,
     val isSignedIn: Boolean = false,
@@ -149,9 +165,13 @@ data class RemoteUiState(
     val childNotificationSyncSupported: Boolean? = null,
     val childNotificationSyncEnabled: Boolean = false,
     val childNotificationListenerConnected: Boolean = false,
+    val childCallLogSyncSupported: Boolean? = null,
+    val childCallLogGranted: Boolean = false,
+    val childCallSyncEnabled: Boolean = false,
     val childAudioStandbyActive: Boolean = false,
     val audioOutputRoute: String = "speaker",
     val isRemoteAudioMuted: Boolean = false,
+    val remoteAudioGain: Float = 2.0f,
     val batteryOptimizationIgnored: Boolean? = null,
     val pendingActionMessage: String = "",
     val isRemoteCameraActive: Boolean = false,
@@ -169,6 +189,8 @@ data class RemoteUiState(
     val activeFileCategory: String = "airlink",
     val activeTransfer: RemoteProtocol.TransferProgress? = null,
     val remoteNotifications: List<SyncedNotification> = emptyList(),
+    val remoteCalls: List<SyncedCallRecord> = emptyList(),
+    val childCallState: ChildCallState = ChildCallState(),
     val pendingConsent: PendingConsentPrompt? = null,
     val assistGuidance: AssistGuidance? = null,
     val auditLogs: List<AuditLogEntry> = emptyList(),

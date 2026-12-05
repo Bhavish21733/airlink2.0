@@ -4,7 +4,7 @@ import android.content.Context
 import com.airlink.transfer.model.SyncedNotification
 
 data class NotificationPrivacyConfig(
-    val syncEnabled: Boolean = true,
+    val syncEnabled: Boolean = false,
     val hideSensitiveBody: Boolean = false,
     val excludedPackages: Set<String> = emptySet()
 )
@@ -27,11 +27,12 @@ object NotificationPrivacyFilter {
 }
 
 class NotificationPrivacyPrefs(context: Context) {
-    private val prefs = context.getSharedPreferences("airlink_notif_privacy", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("airlink_notif_privacy", Context.MODE_PRIVATE)
 
     fun load(): NotificationPrivacyConfig {
         return NotificationPrivacyConfig(
-            syncEnabled = prefs.getBoolean("sync_enabled", true),
+            syncEnabled = prefs.getBoolean("sync_enabled", false),
             hideSensitiveBody = prefs.getBoolean("hide_body", false),
             excludedPackages = prefs.getStringSet("excluded_pkgs", emptySet())?.toSet() ?: emptySet()
         )
@@ -39,6 +40,9 @@ class NotificationPrivacyPrefs(context: Context) {
 
     fun setSyncEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("sync_enabled", enabled).apply()
+        if (!enabled) {
+            PersistentTelemetryStore.clearNotifications(appContext)
+        }
     }
 
     fun setHideSensitiveBody(hide: Boolean) {

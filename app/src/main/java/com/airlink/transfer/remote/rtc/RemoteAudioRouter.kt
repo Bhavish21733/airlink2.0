@@ -1,7 +1,9 @@
 package com.airlink.transfer.remote.rtc
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 
@@ -41,11 +43,13 @@ class RemoteAudioRouter(context: Context) {
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var previousMode: Int? = null
     private var activeRoute: AudioRoutingPolicy.RouteChoice = AudioRoutingPolicy.RouteChoice.SPEAKER
+    private var focusRequest: AudioFocusRequest? = null
 
     fun applyRoute(requestedRoute: String = "speaker"): AudioRoutingPolicy.RouteChoice {
         if (previousMode == null) {
             previousMode = runCatching { audioManager.mode }.getOrNull()
         }
+        requestVoiceAudioFocus()
         runCatching { audioManager.mode = AudioManager.MODE_IN_COMMUNICATION }
 
         val externalDevice = findExternalHeadsetDevice()
@@ -95,6 +99,7 @@ class RemoteAudioRouter(context: Context) {
     fun currentRoute(): AudioRoutingPolicy.RouteChoice = activeRoute
 
     fun release() {
+        abandonVoiceAudioFocus()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { audioManager.clearCommunicationDevice() }
         } else {
@@ -109,6 +114,44 @@ class RemoteAudioRouter(context: Context) {
             runCatching { audioManager.mode = prev }
         }
         previousMode = null
+    }
+
+    private fun requestVoiceAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (focusRequest == null) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(true)
+                    .build()
+                focusRequest = req
+                runCatching { audioManager.requestAudioFocus(req) }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
+            }
+        }
+    }
+
+    private fun abandonVoiceAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { req ->
+                runCatching { audioManager.abandonAudioFocusRequest(req) }
+            }
+            focusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { audioManager.abandonAudioFocus(null) }
+        }
     }
 
     private fun findExternalHeadsetDevice(): AudioDeviceInfo? {

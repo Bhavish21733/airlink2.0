@@ -29,7 +29,9 @@ class RemoteCameraService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null || intent.action == ACTION_STOP) {
+        val remotePrefs = getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
+        if (intent?.action == ACTION_STOP) {
+            remotePrefs.edit().putBoolean(PREF_AUDIO_STANDBY_OPTED_IN, false).apply()
             val wasAudioStandby = isAudioStandbyActive
             markStopped()
             if (wasAudioStandby) {
@@ -42,7 +44,19 @@ class RemoteCameraService : Service() {
             return START_NOT_STICKY
         }
 
-        if (intent.action == ACTION_DOWNGRADE_TO_AUDIO_STANDBY) {
+        // Handle START_STICKY OS restart (intent == null) by restoring Audio Standby if opted in.
+        val resolvedAction = intent?.action ?: if (
+            remotePrefs.getBoolean(PREF_AUDIO_STANDBY_OPTED_IN, false) &&
+            !com.airlink.transfer.remote.security.ChildAuthorizationStore(applicationContext).load().remoteAccessPaused
+        ) {
+            ACTION_START_AUDIO_STANDBY
+        } else {
+            markStopped()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (resolvedAction == ACTION_DOWNGRADE_TO_AUDIO_STANDBY) {
             val hasMicPerm = ContextCompat.checkSelfPermission(
                 applicationContext,
                 Manifest.permission.RECORD_AUDIO
@@ -67,15 +81,16 @@ class RemoteCameraService : Service() {
             } catch (_: Exception) {
                 markStopped()
                 stopSelf()
+                return START_NOT_STICKY
             }
-            return START_NOT_STICKY
+            return START_STICKY
         }
 
-        val audioStandbyOnly = intent.action == ACTION_START_AUDIO_STANDBY
-        val audioOnly = intent.action == ACTION_START_AUDIO_ONLY || audioStandbyOnly
-        val front = intent.getBooleanExtra(EXTRA_FRONT, false)
-        val withAudio = intent.getBooleanExtra(EXTRA_AUDIO, false) || audioOnly
-        val resolution = intent.getStringExtra(EXTRA_RESOLUTION) ?: "720p"
+        val audioStandbyOnly = resolvedAction == ACTION_START_AUDIO_STANDBY
+        val audioOnly = resolvedAction == ACTION_START_AUDIO_ONLY || audioStandbyOnly
+        val front = intent?.getBooleanExtra(EXTRA_FRONT, false) ?: false
+        val withAudio = (intent?.getBooleanExtra(EXTRA_AUDIO, false) ?: false) || audioOnly
+        val resolution = intent?.getStringExtra(EXTRA_RESOLUTION) ?: "720p"
 
         val hasCamPerm = ContextCompat.checkSelfPermission(
             applicationContext,
@@ -108,6 +123,7 @@ class RemoteCameraService : Service() {
                 else -> "camera_only"
             }
             if (audioStandbyOnly) {
+                remotePrefs.edit().putBoolean(PREF_AUDIO_STANDBY_OPTED_IN, true).apply()
                 // Owner explicitly armed Microphone Standby while app was visible.
                 // Capture stays off until an authorized remote session sends request_audio_view.
                 ServerState.updateRemote {
@@ -150,7 +166,7 @@ class RemoteCameraService : Service() {
             return START_NOT_STICKY
         }
 
-        return START_NOT_STICKY
+        return if (audioStandbyOnly || isAudioStandbyActive) START_STICKY else START_NOT_STICKY
     }
 
     // Validated across all 4 variant merged manifests by CI gate; avoids AGP 8.13.2 Lint bug #336738732 in play flavor.
@@ -185,8 +201,11 @@ class RemoteCameraService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        markStopped()
-        stopSelf()
+        // Keep owner-armed Audio Standby alive when the Child app UI is swiped closed from Recents.
+        if (!isAudioStandbyActive && activeMode != "audio_only") {
+            markStopped()
+            stopSelf()
+        }
         super.onTaskRemoved(rootIntent)
     }
 
@@ -267,6 +286,7 @@ class RemoteCameraService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "airlink_remote_camera"
+        const val PREF_AUDIO_STANDBY_OPTED_IN = "child_audio_standby_opted_in"
         const val NOTIFICATION_ID = 3006
         const val ACTION_START_AUDIO_STANDBY = "com.airlink.transfer.REMOTE_AUDIO_STANDBY"
         const val ACTION_START_AUDIO_ONLY = "com.airlink.transfer.REMOTE_AUDIO_ONLY"

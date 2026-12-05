@@ -99,13 +99,65 @@ class NotificationOutbox(
         fun mergeIncoming(
             existing: List<SyncedNotification>,
             incoming: SyncedNotification,
-            maxItems: Int = 40
+            maxItems: Int = 50
         ): List<SyncedNotification> {
             val incomingFp = fingerprint(incoming)
             if (existing.any { fingerprint(it) == incomingFp }) {
                 return existing
             }
-            return (listOf(incoming) + existing).take(maxItems)
+            return (listOf(incoming) + existing)
+                .sortedByDescending { it.timestamp }
+                .take(maxItems)
+        }
+
+        fun mergeBatch(
+            existing: List<SyncedNotification>,
+            incoming: List<SyncedNotification>,
+            maxItems: Int = 50
+        ): List<SyncedNotification> {
+            if (incoming.isEmpty()) return existing
+            val byFp = LinkedHashMap<String, SyncedNotification>()
+            for (item in (incoming + existing).sortedByDescending { it.timestamp }) {
+                val fp = fingerprint(item)
+                if (!byFp.containsKey(fp)) {
+                    byFp[fp] = item
+                    if (byFp.size >= maxItems) break
+                }
+            }
+            return byFp.values.toList()
+        }
+
+        fun toWireMaps(items: List<SyncedNotification>, maxItems: Int = 40): List<Map<String, Any>> {
+            return items.take(maxItems).map { n ->
+                mapOf(
+                    "app" to n.app,
+                    "title" to n.title,
+                    "text" to n.text,
+                    "timestamp" to n.timestamp,
+                    "packageName" to n.packageName,
+                    "key" to n.key
+                )
+            }
+        }
+
+        fun fromWireMaps(raw: List<*>?): List<SyncedNotification> {
+            if (raw.isNullOrEmpty()) return emptyList()
+            val list = mutableListOf<SyncedNotification>()
+            for (entry in raw) {
+                val map = entry as? Map<*, *> ?: continue
+                val ts = (map["timestamp"] as? Number)?.toLong() ?: 0L
+                list.add(
+                    SyncedNotification(
+                        app = map["app"]?.toString().orEmpty(),
+                        title = map["title"]?.toString().orEmpty(),
+                        text = map["text"]?.toString().orEmpty(),
+                        timestamp = ts,
+                        packageName = map["packageName"]?.toString().orEmpty(),
+                        key = map["key"]?.toString().orEmpty()
+                    )
+                )
+            }
+            return mergeBatch(emptyList(), list)
         }
     }
 }

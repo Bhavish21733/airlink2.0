@@ -4,6 +4,7 @@ import com.airlink.transfer.data.NotificationPrivacyConfig
 import com.airlink.transfer.data.NotificationPrivacyFilter
 import com.airlink.transfer.model.SyncedNotification
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -17,6 +18,11 @@ class NotificationPrivacyFilterTest {
         timestamp = 1700000000000L,
         packageName = "com.example.bank"
     )
+
+    @Test
+    fun `notification sync defaults to opt-in disabled before explicit user consent`() {
+        assertFalse(NotificationPrivacyConfig().syncEnabled)
+    }
 
     @Test
     fun `drops notifications when sync is disabled`() {

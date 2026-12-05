@@ -19,7 +19,7 @@
     <!-- Used only for optional explicit user visual-assistance bubble; does NOT bypass Android 14+ Camera/Mic FGS rules -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
-    <!-- Explicit While-In-Use Hardware Permissions for Authorized Remote Camera -->
+    <!-- Explicit While-In-Use Hardware Permissions for Authorized Remote Camera & Mic -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />

@@ -63,11 +63,13 @@ android {
             applicationIdSuffix = ".sideload"
             versionNameSuffix = "-sideload"
             buildConfigField("boolean", "NOTIFICATION_SYNC_SUPPORTED", "false")
+            buildConfigField("boolean", "CALL_LOG_SYNC_SUPPORTED", "true")
             buildConfigField("String", "DISTRIBUTION_FLAVOR", "\"sideload\"")
         }
         create("play") {
             dimension = "distribution"
             buildConfigField("boolean", "NOTIFICATION_SYNC_SUPPORTED", "true")
+            buildConfigField("boolean", "CALL_LOG_SYNC_SUPPORTED", "false")
             buildConfigField("String", "DISTRIBUTION_FLAVOR", "\"play\"")
         }
     }

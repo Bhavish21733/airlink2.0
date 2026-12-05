@@ -26,6 +26,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.airlink.transfer.billing.BillingManager
 import com.airlink.transfer.remote.security.PermissionPromptPlanner
+import com.airlink.transfer.remote.service.CallSyncBridge
 import com.airlink.transfer.remote.service.RemoteCameraService
 import com.airlink.transfer.remote.service.RemoteScreenShareService
 import com.airlink.transfer.remote.service.RemoteSessionService
@@ -117,11 +118,6 @@ class MainActivity : ComponentActivity() {
             handleCameraConsentApproved(front, audio, resolution)
         }
 
-        if (!uiPrefs.getBoolean("startup_perms_prompted_once", false)) {
-            uiPrefs.edit().putBoolean("startup_perms_prompted_once", true).apply()
-            requestNeededPermissions(initialAutoLaunch = true)
-        }
-
         val airLightPalette = lightColorScheme(
             primary = Color(0xFF3B5BDB),
             onPrimary = Color.White,
@@ -161,6 +157,18 @@ class MainActivity : ComponentActivity() {
                         when (perm) {
                             Manifest.permission.CAMERA -> requestCameraOrMicPermissions(needCamera = true, needMic = false)
                             Manifest.permission.RECORD_AUDIO -> requestCameraOrMicPermissions(needCamera = false, needMic = true)
+                            "AIRLINK_CALL_SYNC" -> if (CallSyncBridge.isSupported()) {
+                                requestSpecificPermissions(
+                                    CallSyncBridge.requiredPermissions(),
+                                    settingsMessage = "Open App Settings -> Permissions to allow Phone & Call Logs."
+                                )
+                            }
+                            Manifest.permission.POST_NOTIFICATIONS -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                requestSpecificPermissions(
+                                    listOf(Manifest.permission.POST_NOTIFICATIONS),
+                                    settingsMessage = "Open App Settings -> Notifications to allow AirLink alerts."
+                                )
+                            }
                             else -> requestCameraOrMicPermissions(needCamera = true, needMic = true)
                         }
                     },
@@ -261,6 +269,30 @@ class MainActivity : ComponentActivity() {
             editor.apply()
             permissionLauncher.launch(plan.toRequest.toTypedArray())
         }
+    }
+
+    private fun requestSpecificPermissions(candidates: List<String>, settingsMessage: String) {
+        val missing = candidates.filter { perm ->
+            ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            Toast.makeText(this, "Permission already granted.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val prefs = getSharedPreferences("airlink_ui_prefs", Context.MODE_PRIVATE)
+        val permanentlyBlocked = missing.all { perm ->
+            prefs.getBoolean("asked_$perm", false) &&
+                !ActivityCompat.shouldShowRequestPermissionRationale(this, perm)
+        }
+        if (permanentlyBlocked) {
+            Toast.makeText(this, settingsMessage, Toast.LENGTH_LONG).show()
+            openAppPermissionsSettings()
+            return
+        }
+        val editor = prefs.edit()
+        missing.forEach { editor.putBoolean("asked_$it", true) }
+        editor.apply()
+        permissionLauncher.launch(missing.toTypedArray())
     }
 
     private fun openAppPermissionsSettings() {

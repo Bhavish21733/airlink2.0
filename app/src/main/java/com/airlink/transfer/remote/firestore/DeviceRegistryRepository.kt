@@ -2,12 +2,18 @@ package com.airlink.transfer.remote.firestore
 
 import android.content.Context
 import android.os.Build
+import com.airlink.transfer.data.NotificationOutbox
+import com.airlink.transfer.model.SyncedNotification
 import com.airlink.transfer.remote.auth.FirebaseAuthRepository
+import com.airlink.transfer.remote.model.CallLogCodec
+import com.airlink.transfer.remote.model.ChildCallState
 import com.airlink.transfer.remote.model.IceConfigBundle
 import com.airlink.transfer.remote.model.RemoteDeviceRecord
 import com.airlink.transfer.remote.model.RemoteRole
+import com.airlink.transfer.remote.model.SyncedCallRecord
 import com.airlink.transfer.remote.model.awaitResult
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
@@ -154,6 +160,128 @@ class DeviceRegistryRepository(
                 )
                 .awaitResult()
         }
+    }
+
+    data class ChildCloudTelemetry(
+        val notifications: List<SyncedNotification> = emptyList(),
+        val calls: List<SyncedCallRecord> = emptyList(),
+        val callState: ChildCallState = ChildCallState(),
+        val notificationSyncSupported: Boolean? = null,
+        val notificationSyncEnabled: Boolean = false,
+        val notificationListenerConnected: Boolean = false,
+        val callLogSupported: Boolean? = null,
+        val callLogGranted: Boolean = false,
+        val callSyncEnabled: Boolean = false,
+        val audioStandbyActive: Boolean = false
+    )
+
+    /**
+     * Pushes explicitly opted-in Child notifications, call history, live call state, and permission health to Firestore
+     * so the Parent receives updates even when the Child app UI is closed or WebRTC isn't active yet.
+     */
+    suspend fun syncChildTelemetryToCloud(
+        notifications: List<SyncedNotification>? = null,
+        calls: List<SyncedCallRecord>? = null,
+        callState: ChildCallState? = null,
+        notificationSyncSupported: Boolean? = null,
+        notificationSyncEnabled: Boolean? = null,
+        notificationListenerConnected: Boolean? = null,
+        callLogSupported: Boolean? = null,
+        callLogGranted: Boolean? = null,
+        callSyncEnabled: Boolean? = null,
+        audioStandbyActive: Boolean? = null
+    ): Result<Unit> {
+        val uid = authRepo.currentUid()
+            ?: return Result.failure(IllegalStateException("Sign in required."))
+        val db = firestoreOrNull()
+            ?: return Result.failure(IllegalStateException("Firestore unavailable."))
+        val deviceId = authRepo.getOrCreateDeviceId()
+        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }
+        val nowMs = System.currentTimeMillis()
+        val payload = hashMapOf<String, Any>(
+            "deviceName" to deviceName,
+            "role" to RemoteRole.MANAGED.wireValue,
+            "platform" to "android",
+            "authorizedUids" to listOf(uid),
+            "lastSeenAt" to nowMs,
+            "updatedAt" to nowMs.toString()
+        )
+        if (notifications != null) {
+            payload["recentNotifications"] = NotificationOutbox.toWireMaps(notifications, maxItems = 40)
+        }
+        if (calls != null) {
+            payload["recentCalls"] = CallLogCodec.toWireMaps(calls, maxItems = 40)
+        }
+        if (callState != null) {
+            payload["activeCallState"] = CallLogCodec.callStateToWireMap(callState)
+        }
+        if (notificationSyncSupported != null) {
+            payload["notificationSyncSupported"] = notificationSyncSupported
+        }
+        if (notificationSyncEnabled != null) {
+            payload["notificationSyncEnabled"] = notificationSyncEnabled
+        }
+        if (notificationListenerConnected != null) {
+            payload["notificationListenerConnected"] = notificationListenerConnected
+        }
+        if (callLogSupported != null) {
+            payload["callLogSupported"] = callLogSupported
+        }
+        if (callLogGranted != null) {
+            payload["callLogGranted"] = callLogGranted
+        }
+        if (callSyncEnabled != null) {
+            payload["callSyncEnabled"] = callSyncEnabled
+        }
+        if (audioStandbyActive != null) {
+            payload["audioStandbyActive"] = audioStandbyActive
+        }
+        return runCatching {
+            db.collection("users").document(uid)
+                .collection("devices").document(deviceId)
+                .set(payload, SetOptions.merge())
+                .awaitResult()
+            Unit
+        }
+    }
+
+    fun observeChildTelemetry(
+        childOwnerUid: String,
+        childDeviceId: String,
+        onTelemetry: (ChildCloudTelemetry) -> Unit
+    ): ListenerRegistration? {
+        val db = firestoreOrNull() ?: return null
+        val owner = childOwnerUid.ifBlank { authRepo.currentUid().orEmpty() }
+        if (owner.isBlank() || childDeviceId.isBlank()) return null
+        return db.collection("users").document(owner)
+            .collection("devices").document(childDeviceId)
+            .addSnapshotListener { snap, err ->
+                if (err != null || snap == null || !snap.exists()) return@addSnapshotListener
+                val rawNotifs = snap.get("recentNotifications") as? List<*>
+                val rawCalls = snap.get("recentCalls") as? List<*>
+                val callState = CallLogCodec.callStateFromWireMap(snap.get("activeCallState"))
+                val notifSupported = snap.getBoolean("notificationSyncSupported")
+                val notifEnabled = snap.getBoolean("notificationSyncEnabled") ?: false
+                val notifBound = snap.getBoolean("notificationListenerConnected") ?: false
+                val callSupported = snap.getBoolean("callLogSupported")
+                val callGranted = snap.getBoolean("callLogGranted") ?: false
+                val callEnabled = snap.getBoolean("callSyncEnabled") ?: false
+                val audioStandby = snap.getBoolean("audioStandbyActive") ?: false
+                onTelemetry(
+                    ChildCloudTelemetry(
+                        notifications = NotificationOutbox.fromWireMaps(rawNotifs),
+                        calls = CallLogCodec.fromWireMaps(rawCalls),
+                        callState = callState,
+                        notificationSyncSupported = notifSupported,
+                        notificationSyncEnabled = notifEnabled,
+                        notificationListenerConnected = notifBound,
+                        callLogSupported = callSupported,
+                        callLogGranted = callGranted,
+                        callSyncEnabled = callEnabled,
+                        audioStandbyActive = audioStandby
+                    )
+                )
+            }
     }
 
     suspend fun listAuthorizedDevices(): List<RemoteDeviceRecord> =

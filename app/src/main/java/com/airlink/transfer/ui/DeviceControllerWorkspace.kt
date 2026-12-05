@@ -18,6 +18,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallMade
+import androidx.compose.material.icons.filled.CallMissed
+import androidx.compose.material.icons.filled.CallReceived
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Cancel
@@ -81,6 +85,9 @@ import com.airlink.transfer.service.NotificationSyncService
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -100,26 +107,27 @@ fun DeviceControllerWorkspace(
         remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
 
     val isLocalMode = localState.isConnected
-    var activeTool by remember(initialTool) { mutableIntStateOf(initialTool) } // 0=Camera, 1=Screen, 2=Files, 3=Apps&Clip, 4=Alerts
+    var activeTool by remember(initialTool) { mutableIntStateOf(initialTool) } // 0=Mic, 1=Alerts, 2=Calls, 3=Camera, 4=Screen, 5=Files, 6=Apps
 
     LaunchedEffect(initialTool) {
         activeTool = initialTool
         if (isLocalMode) {
             when (initialTool) {
-                2 -> LocalPeerSessionManager.loadFiles()
-                3 -> {
+                1 -> LocalPeerSessionManager.loadNotifications()
+                5 -> LocalPeerSessionManager.loadFiles()
+                6 -> {
                     LocalPeerSessionManager.loadApps()
                     LocalPeerSessionManager.pullClipboard()
                 }
-                4 -> LocalPeerSessionManager.loadNotifications()
             }
         } else if (isRemoteConnected) {
             when (initialTool) {
-                2 -> RemoteSessionService.activeInstance?.sendControlCommand(
+                2 -> RemoteSessionService.activeInstance?.sendControlCommand("request_calls_log")
+                5 -> RemoteSessionService.activeInstance?.sendControlCommand(
                     "list_files",
                     mapOf("category" to remote.activeFileCategory)
                 )
-                3 -> {
+                6 -> {
                     RemoteSessionService.activeInstance?.sendControlCommand("list_apps")
                     RemoteSessionService.activeInstance?.sendControlCommand("get_clipboard")
                 }
@@ -211,13 +219,15 @@ fun DeviceControllerWorkspace(
             }
         }
 
-        // AirDroid-style Tool Selector Strip
+        // Focused Tool Selector Strip: Mic, Alerts, Calls first, with optional Camera/Screen/Files/Apps
         val tools = listOf(
+            "Mic" to Icons.Default.Mic,
+            "Alerts" to Icons.Default.Notifications,
+            "Calls" to Icons.Default.Call,
             "Camera" to Icons.Default.Videocam,
             "Screen" to Icons.Default.Cast,
             "Files" to Icons.Default.Folder,
-            "Apps" to Icons.Default.Apps,
-            "Alerts" to Icons.Default.Notifications
+            "Apps" to Icons.Default.Apps
         )
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(tools.indices.toList()) { idx ->
@@ -230,20 +240,21 @@ fun DeviceControllerWorkspace(
                         activeTool = idx
                         if (isLocalMode) {
                             when (idx) {
-                                2 -> LocalPeerSessionManager.loadFiles()
-                                3 -> {
+                                1 -> LocalPeerSessionManager.loadNotifications()
+                                5 -> LocalPeerSessionManager.loadFiles()
+                                6 -> {
                                     LocalPeerSessionManager.loadApps()
                                     LocalPeerSessionManager.pullClipboard()
                                 }
-                                4 -> LocalPeerSessionManager.loadNotifications()
                             }
                         } else if (isRemoteConnected) {
                             when (idx) {
-                                2 -> RemoteSessionService.activeInstance?.sendControlCommand(
+                                2 -> RemoteSessionService.activeInstance?.sendControlCommand("request_calls_log")
+                                5 -> RemoteSessionService.activeInstance?.sendControlCommand(
                                     "list_files",
                                     mapOf("category" to remote.activeFileCategory)
                                 )
-                                3 -> {
+                                6 -> {
                                     RemoteSessionService.activeInstance?.sendControlCommand("list_apps")
                                     RemoteSessionService.activeInstance?.sendControlCommand("get_clipboard")
                                 }
@@ -255,11 +266,13 @@ fun DeviceControllerWorkspace(
         }
 
         when (activeTool) {
-            0 -> ControllerCameraPanel(isLocalMode = isLocalMode)
-            1 -> ControllerScreenPanel(isLocalMode = isLocalMode)
-            2 -> ControllerFilesPanel(isLocalMode = isLocalMode, onPickFilesToSend = onPickFilesToSend)
-            3 -> ControllerAppsAndClipboardPanel(isLocalMode = isLocalMode)
-            4 -> ControllerAlertsPanel(isLocalMode = isLocalMode)
+            0 -> ControllerMicPanel(isLocalMode = isLocalMode)
+            1 -> ControllerAlertsPanel(isLocalMode = isLocalMode)
+            2 -> ControllerCallsPanel(isLocalMode = isLocalMode)
+            3 -> ControllerCameraPanel(isLocalMode = isLocalMode)
+            4 -> ControllerScreenPanel(isLocalMode = isLocalMode)
+            5 -> ControllerFilesPanel(isLocalMode = isLocalMode, onPickFilesToSend = onPickFilesToSend)
+            6 -> ControllerAppsAndClipboardPanel(isLocalMode = isLocalMode)
         }
     }
 }
@@ -295,6 +308,241 @@ private fun ToolPill(
             )
         }
     }
+}
+
+@Composable
+private fun ControllerMicPanel(isLocalMode: Boolean) {
+    val localState by LocalPeerSessionManager.state.collectAsState()
+    val uiState by ServerState.state.collectAsState()
+    val remote = uiState.remote
+    val isRemoteConnected =
+        remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
+    val micActiveNow = if (isLocalMode) {
+        localState.isMicOnlyActive || localState.isAudioListening
+    } else {
+        remote.isRemoteAudioOnlyActive
+    }
+
+    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Live Child Microphone (One-Way)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(
+                when {
+                    micActiveNow -> "Streaming child microphone live (${remote.audioOutputRoute.uppercase()}, ${remote.remoteAudioGain}x gain)."
+                    !isLocalMode && remote.childAudioStandbyActive -> "Child Audio Standby is armed ✓ — tap Listen anytime, even if Child app is closed."
+                    !isLocalMode && !isRemoteConnected -> "Connecting to Child device — once connected, tap Listen below."
+                    else -> "Tap below to listen to the Child phone's microphone clearly in real time."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (!isLocalMode && remote.childAudioStandbyActive) Color(0xFF0CA678) else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Button(
+                onClick = {
+                    if (isLocalMode) {
+                        if (micActiveNow) LocalPeerSessionManager.stopOneWayAudio()
+                        else LocalPeerSessionManager.startOneWayAudio()
+                    } else {
+                        RemoteSessionService.activeInstance?.sendControlCommand(
+                            if (micActiveNow) "stop_audio_view" else "request_audio_view"
+                        )
+                    }
+                },
+                enabled = isLocalMode || isRemoteConnected,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (micActiveNow) Color(0xFFE03131) else Color(0xFF1C7ED6)
+                )
+            ) {
+                Icon(if (micActiveNow) Icons.Default.MicOff else Icons.Default.Mic, contentDescription = null)
+                Spacer(Modifier.size(8.dp))
+                Text(if (micActiveNow) "Stop Listening" else "Listen to Child Microphone")
+            }
+
+            if (!isLocalMode) {
+                Text("Speaker Output", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val currentRoute = remote.audioOutputRoute
+                    OutlinedButton(
+                        onClick = { RemoteSessionService.activeInstance?.setAudioOutputRoute("speaker") },
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (currentRoute == "speaker") "Speaker ✓" else "Speaker", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { RemoteSessionService.activeInstance?.setAudioOutputRoute("earpiece") },
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (currentRoute == "earpiece") "Earpiece ✓" else "Earpiece", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { RemoteSessionService.activeInstance?.setAudioOutputRoute("bluetooth") },
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (currentRoute == "bluetooth") "Headset ✓" else "Headset", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { RemoteSessionService.activeInstance?.setRemoteAudioMuted(!remote.isRemoteAudioMuted) },
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (remote.isRemoteAudioMuted) "Unmute" else "Mute", style = MaterialTheme.typography.labelSmall) }
+                }
+
+                Text("Voice Boost (Loudness)", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(1.0f to "1x Normal", 2.0f to "2x Clear", 3.0f to "3x Boost").forEach { (gain, label) ->
+                        OutlinedButton(
+                            onClick = { RemoteSessionService.activeInstance?.setRemoteAudioGain(gain) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                if (remote.remoteAudioGain == gain) "$label ✓" else label,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControllerCallsPanel(isLocalMode: Boolean) {
+    val uiState by ServerState.state.collectAsState()
+    val remote = uiState.remote
+    val isRemoteConnected =
+        remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
+    val calls = remote.remoteCalls
+    val callState = remote.childCallState
+
+    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Child Calls Data (${calls.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                if (!isLocalMode && isRemoteConnected) {
+                    IconButton(onClick = {
+                        RemoteSessionService.activeInstance?.sendControlCommand("request_calls_log")
+                    }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh call logs")
+                    }
+                }
+            }
+
+            if (callState.state != "IDLE" && callState.updatedAtMs > 0L) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (callState.state == "RINGING") Color(0xFFFFF3BF) else Color(0xFFD3F9D8)
+                    )
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            if (callState.state == "RINGING") "Child Phone Ringing Now" else "Child Phone On Call",
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF111827)
+                        )
+                        if (callState.number.isNotBlank()) {
+                            Text(callState.number, style = MaterialTheme.typography.bodySmall, color = Color(0xFF111827))
+                        }
+                    }
+                }
+            }
+
+            if (!isLocalMode && remote.childCallLogSyncSupported == false) {
+                Text(
+                    "Calls Data (Call Log) is excluded from the Google Play build on the Child phone per Google Play policy. Install the Sideload APK on the Child phone if you want Call Log sync.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else if (!isLocalMode && !remote.childCallLogGranted && calls.isEmpty()) {
+                Text(
+                    "Call Log permission is not granted on the Child phone yet. Allow 'Phone & Call Logs' in Child Setup.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            } else if (!isLocalMode && !remote.childCallSyncEnabled && calls.isEmpty()) {
+                Text(
+                    "Calls Data sharing is currently turned OFF on the Child phone. Enable 'Share Calls Data with Parent (Opt-In)' in Child Setup.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else if (calls.isEmpty()) {
+                Text(
+                    "No call logs synced yet. Calls sync automatically when Child receives/makes a call, even with the app closed.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                calls.take(40).forEach { call ->
+                    val typeIcon = when (call.type) {
+                        "OUTGOING" -> Icons.Default.CallMade
+                        "MISSED", "REJECTED" -> Icons.Default.CallMissed
+                        else -> Icons.Default.CallReceived
+                    }
+                    val typeColor = when (call.type) {
+                        "MISSED", "REJECTED" -> Color(0xFFE03131)
+                        "OUTGOING" -> Color(0xFF1C7ED6)
+                        else -> Color(0xFF0CA678)
+                    }
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(typeIcon, contentDescription = call.type, tint = typeColor, modifier = Modifier.size(20.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    call.name.ifBlank { call.number.ifBlank { "Unknown" } },
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                val sub = buildString {
+                                    if (call.name.isNotBlank() && call.number.isNotBlank()) {
+                                        append(call.number)
+                                        append(" · ")
+                                    }
+                                    append(call.type)
+                                    if (call.durationSeconds > 0L) {
+                                        append(" · ")
+                                        append(formatCallDuration(call.durationSeconds))
+                                    }
+                                }
+                                Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (call.timestamp > 0L) {
+                                Text(
+                                    formatShortTimestamp(call.timestamp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatCallDuration(totalSec: Long): String {
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return if (mins > 0L) "${mins}m ${secs}s" else "${secs}s"
+}
+
+private fun formatShortTimestamp(ms: Long): String {
+    if (ms <= 0L) return ""
+    return SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(ms))
 }
 
 @Composable
@@ -1075,14 +1323,37 @@ private fun ControllerAlertsPanel(isLocalMode: Boolean) {
             if (supported && list.isEmpty()) {
                 Text("No synced notifications yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else if (supported) {
-                list.take(30).forEach { n ->
+                list.take(50).forEach { n ->
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                     ) {
-                        Column(modifier = Modifier.padding(10.dp)) {
-                            Text("${n.app} — ${n.title}", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-                            if (n.text.isNotBlank()) Text(n.text, style = MaterialTheme.typography.bodySmall)
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    n.app.ifBlank { "App" },
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color(0xFF3B5BDB)
+                                )
+                                if (n.timestamp > 0L) {
+                                    Text(
+                                        formatShortTimestamp(n.timestamp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            if (n.title.isNotBlank()) {
+                                Text(n.title, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+                            }
+                            if (n.text.isNotBlank()) {
+                                Text(n.text, style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
                 }

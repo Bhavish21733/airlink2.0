@@ -3,6 +3,8 @@ package com.airlink.transfer
 import com.airlink.transfer.data.NotificationOutbox
 import com.airlink.transfer.model.SyncedNotification
 import com.airlink.transfer.remote.model.AuditLogEntry
+import com.airlink.transfer.remote.model.CallLogCodec
+import com.airlink.transfer.remote.model.ChildCallState
 import com.airlink.transfer.remote.model.DeviceReachabilityState
 import com.airlink.transfer.remote.model.DeviceReachabilityTracker
 import com.airlink.transfer.remote.model.OnlinePeerInfo
@@ -10,6 +12,7 @@ import com.airlink.transfer.remote.model.RemoteDeviceRecord
 import com.airlink.transfer.remote.model.RemoteDeviceSelector
 import com.airlink.transfer.remote.model.RemotePhase
 import com.airlink.transfer.remote.model.RemoteUiState
+import com.airlink.transfer.remote.model.SyncedCallRecord
 import com.airlink.transfer.remote.rtc.AudioRoutingPolicy
 import com.airlink.transfer.remote.security.DiagnosticLogFormatter
 import com.airlink.transfer.remote.security.PermissionPromptPlanner
@@ -170,5 +173,41 @@ class ReliabilityHardeningTest {
         )
         assertFalse(summary.contains("test@secret.org"))
         assertTrue(summary.contains("v1.0.29 (play)"))
+    }
+
+    @Test
+    fun `notification batch merge and wire roundtrip preserve newest unique alerts`() {
+        val older = SyncedNotification("WhatsApp", "Mom", "Call me", 1_700_000_001_000L, "com.whatsapp", "w1")
+        val newer = SyncedNotification("Phone", "Missed Call", "Dad", 1_700_000_005_000L, "com.android.dialer", "p1")
+        val merged = NotificationOutbox.mergeBatch(listOf(older), listOf(older, newer))
+        assertEquals(2, merged.size)
+        assertEquals(newer.key, merged.first().key)
+
+        val wire = NotificationOutbox.toWireMaps(merged)
+        val restored = NotificationOutbox.fromWireMaps(wire)
+        assertEquals(merged.size, restored.size)
+        assertEquals("Phone", restored.first().app)
+    }
+
+    @Test
+    fun `call log codec maps types, merges uniquely, and roundtrips call state`() {
+        assertEquals("INCOMING", CallLogCodec.mapAndroidCallType(1))
+        assertEquals("OUTGOING", CallLogCodec.mapAndroidCallType(2))
+        assertEquals("MISSED", CallLogCodec.mapAndroidCallType(3))
+        assertEquals("REJECTED", CallLogCodec.mapAndroidCallType(5))
+
+        val c1 = SyncedCallRecord("101", "Alice", "+919876543210", "INCOMING", 42L, 1_700_000_010_000L)
+        val c2 = SyncedCallRecord("102", "", "+911234567890", "MISSED", 0L, 1_700_000_020_000L)
+        val merged = CallLogCodec.mergeCalls(listOf(c1), listOf(c1, c2))
+        assertEquals(2, merged.size)
+        assertEquals("102", merged.first().id)
+
+        val restoredCalls = CallLogCodec.fromWireMaps(CallLogCodec.toWireMaps(merged))
+        assertEquals(2, restoredCalls.size)
+        assertEquals(42L, restoredCalls[1].durationSeconds)
+
+        val cs = ChildCallState(state = "RINGING", number = "+919876543210", name = "Alice", updatedAtMs = 999L)
+        val restoredState = CallLogCodec.callStateFromWireMap(CallLogCodec.callStateToWireMap(cs))
+        assertEquals(cs, restoredState)
     }
 }

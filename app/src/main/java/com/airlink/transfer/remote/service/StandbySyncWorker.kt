@@ -9,10 +9,15 @@ import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.airlink.transfer.MainActivity
+import com.airlink.transfer.data.NotificationPrivacyPrefs
+import com.airlink.transfer.data.PersistentTelemetryStore
 import com.airlink.transfer.remote.auth.FirebaseAuthRepository
 import com.airlink.transfer.remote.firestore.DeviceRegistryRepository
+import com.airlink.transfer.remote.model.ChildCallState
 import com.airlink.transfer.remote.model.RemoteRole
 import com.airlink.transfer.remote.security.AuditLogStore
+import com.airlink.transfer.remote.security.ChildAuthorizationStore
+import com.airlink.transfer.service.NotificationSyncService
 
 /**
  * WorkManager job enqueued on BOOT_COMPLETED and MY_PACKAGE_REPLACED.
@@ -42,6 +47,48 @@ class StandbySyncWorker(
 
         val registryRepo = DeviceRegistryRepository(applicationContext, authRepo)
         val regResult = registryRepo.registerCurrentDevice(role = role, explicitRestore = false)
+
+        if (role == RemoteRole.MANAGED) {
+            val paused = ChildAuthorizationStore(applicationContext).load().remoteAccessPaused
+            val privacyCfg = NotificationPrivacyPrefs(applicationContext).load()
+            val notifActive = !paused &&
+                NotificationSyncService.isSupported() &&
+                NotificationSyncService.isEnabled(applicationContext) &&
+                privacyCfg.syncEnabled
+            val notifs = if (notifActive) {
+                PersistentTelemetryStore.loadNotifications(applicationContext)
+            } else {
+                emptyList()
+            }
+            val callSupported = CallSyncBridge.isSupported()
+            val callGranted = callSupported && CallSyncBridge.hasPermission(applicationContext)
+            val callActive = !paused && callSupported && callGranted && CallSyncBridge.isOptedIn(applicationContext)
+            val calls = if (callActive) {
+                CallSyncBridge.readAndCacheRecentCalls(applicationContext)
+            } else {
+                emptyList()
+            }
+            val callState = if (callActive) {
+                PersistentTelemetryStore.loadCallState(applicationContext)
+            } else {
+                ChildCallState()
+            }
+            registryRepo.syncChildTelemetryToCloud(
+                notifications = notifs,
+                calls = calls,
+                callState = callState,
+                notificationSyncSupported = NotificationSyncService.isSupported(),
+                notificationSyncEnabled = notifActive,
+                notificationListenerConnected = NotificationSyncService.listenerConnected.value,
+                callLogSupported = callSupported,
+                callLogGranted = callGranted,
+                callSyncEnabled = callActive,
+                audioStandbyActive = RemoteCameraService.isAudioStandbyActive
+            )
+            if (NotificationSyncService.isEnabled(applicationContext) && !NotificationSyncService.listenerConnected.value) {
+                NotificationSyncService.requestRebindIfPermitted(applicationContext)
+            }
+        }
 
         AuditLogStore(applicationContext).record(
             "boot_sync",

@@ -329,6 +329,10 @@ jobs:
               if found_bad:
                   print(f"::error title=SideloadAuditFailed::Forbidden manifest symbols in {label}: {found_bad}")
                   sys.exit(1)
+              for req_sideload in ["REQUEST_INSTALL_PACKAGES", "READ_CALL_LOG", "READ_PHONE_STATE", "CallStateReceiver"]:
+                  if req_sideload not in tree and req_sideload not in perms:
+                      print(f"::error title=SideloadAuditFailed::Expected {req_sideload} in {label}")
+                      sys.exit(1)
 
           if "com.airlink.transfer.sideload" not in rel_tree:
               print("::error title=SideloadAuditFailed::Missing com.airlink.transfer.sideload package id")
@@ -356,10 +360,38 @@ jobs:
                   print(f"::error title=DexAuditFailed::Restricted class/API references in {apk_path} DEX: {hits}")
                   sys.exit(1)
 
-          forbidden_always = ["READ_SMS", "RECEIVE_SMS", "AccessibilityService", "BIND_ACCESSIBILITY_SERVICE"]
-          bad_play = [tok for tok in forbidden_always if tok in play_tree or tok in play_perms]
+          forbidden_in_play = [
+              "READ_SMS",
+              "RECEIVE_SMS",
+              "AccessibilityService",
+              "BIND_ACCESSIBILITY_SERVICE",
+              "READ_CALL_LOG",
+              "READ_PHONE_STATE",
+              "CallStateReceiver",
+              "REQUEST_INSTALL_PACKAGES",
+          ]
+          play_rel_manifest = pathlib.Path("manifest_audit/play_release_merged_AndroidManifest.xml").read_text(errors="replace")
+          bad_play = [tok for tok in forbidden_in_play if tok in play_tree or tok in play_perms or tok in play_rel_manifest]
           if bad_play:
-              print(f"::error title=PlayAuditFailed::Unexpected restricted symbols in play APK: {bad_play}")
+              print(f"::error title=PlayAuditFailed::Unexpected restricted symbols in play manifest/APK: {bad_play}")
+              sys.exit(1)
+
+          forbidden_play_dex = [
+              b"CallStateReceiver",
+              b"Landroid/provider/CallLog",
+              b"android.permission.READ_CALL_LOG",
+              b"android.permission.READ_PHONE_STATE",
+              b"android.permission.REQUEST_INSTALL_PACKAGES",
+              b"android.permission.READ_SMS",
+              b"android.permission.RECEIVE_SMS",
+              b"Landroid/accessibilityservice/AccessibilityService;",
+              b"BIND_ACCESSIBILITY_SERVICE",
+          ]
+          with zipfile.ZipFile(play_apk, "r") as zf:
+              play_dex_blobs = b"\n".join(zf.read(n) for n in zf.namelist() if n.endswith(".dex"))
+          play_dex_hits = [tok.decode() for tok in forbidden_play_dex if tok in play_dex_blobs]
+          if play_dex_hits:
+              print(f"::error title=PlayDexAuditFailed::Restricted class/API references in {play_apk} DEX: {play_dex_hits}")
               sys.exit(1)
 
           if "NotificationSyncService" not in play_tree or "BIND_NOTIFICATION_LISTENER_SERVICE" not in play_tree:

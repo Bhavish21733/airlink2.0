@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Devices
@@ -125,6 +126,7 @@ import com.airlink.transfer.remote.model.ScreenCaptureMode
 import com.airlink.transfer.remote.security.ChildAuthorizationStore
 import com.airlink.transfer.remote.security.DiagnosticLogFormatter
 import com.airlink.transfer.remote.security.PermissionPromptPlanner
+import com.airlink.transfer.remote.service.CallSyncBridge
 import com.airlink.transfer.remote.service.RemoteCameraService
 import com.airlink.transfer.remote.service.RemoteScreenShareService
 import com.airlink.transfer.remote.service.RemoteSessionService
@@ -153,6 +155,17 @@ private suspend fun syncManagedDevicesFromCloud(
             state.copy(devices = merged)
         }
         RemoteSessionService.activeInstance?.refreshOnlinePeers()
+        val currentState = ServerState.state.value.remote
+        if (currentState.role == RemoteRole.CONTROLLER) {
+            val target = currentState.devices.firstOrNull { it.deviceId == currentState.selectedDeviceId }
+                ?: currentState.devices.firstOrNull { !it.revoked && it.role == RemoteRole.MANAGED.wireValue }
+            if (target != null) {
+                RemoteSessionService.activeInstance?.startObservingSelectedChildTelemetry(
+                    target.ownerUid,
+                    target.deviceId
+                )
+            }
+        }
     }.onFailure { err ->
         ServerState.updateRemote {
             it.copy(errorMessage = err.message ?: "Unable to sync saved child devices from Firebase.")
@@ -270,6 +283,19 @@ fun AirLinkApp(
         }
     }
 
+    LaunchedEffect(remote.isSignedIn, remote.role, remote.isStandbyActive, remote.selectedDeviceId, remote.devices.size) {
+        if (remote.isSignedIn && remote.role == RemoteRole.CONTROLLER) {
+            val target = remote.devices.firstOrNull { it.deviceId == remote.selectedDeviceId }
+                ?: remote.devices.firstOrNull { !it.revoked && it.role == RemoteRole.MANAGED.wireValue }
+            if (target != null) {
+                RemoteSessionService.activeInstance?.startObservingSelectedChildTelemetry(
+                    target.ownerUid,
+                    target.deviceId
+                )
+            }
+        }
+    }
+
     // Helper: Connect automatically when a single/selected child is known, or prompt user when multiple exist
     fun connectOrOpenChild(toolIndex: Int, autoActionOp: String? = null) {
         if (isRemoteConnected) {
@@ -300,6 +326,7 @@ fun AirLinkApp(
                         Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
                     )
                 }
+                RemoteSessionService.activeInstance?.startObservingSelectedChildTelemetry(target.ownerUid, target.deviceId)
                 RemoteSessionService.activeInstance?.initiateRemoteConnection(target.deviceId)
                 activeControllerTool = toolIndex
                 showControllerOverlay = true
@@ -332,6 +359,7 @@ fun AirLinkApp(
                                         Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
                                     )
                                 }
+                                RemoteSessionService.activeInstance?.startObservingSelectedChildTelemetry(child.ownerUid, child.deviceId)
                                 RemoteSessionService.activeInstance?.initiateRemoteConnection(child.deviceId)
                                 activeControllerTool = toolIdx
                                 showControllerOverlay = true
@@ -603,11 +631,18 @@ fun AirLinkApp(
                             registryRepo = registryRepo,
                             onOpenPairingCode = { showPairingCodeModal = true },
                             onConnectChild = { childId ->
+                                val childRec = remote.devices.firstOrNull { it.deviceId == childId }
                                 ServerState.updateRemote { it.copy(selectedDeviceId = childId) }
                                 if (!remote.isStandbyActive) {
                                     ContextCompat.startForegroundService(
                                         context,
                                         Intent(context, RemoteSessionService::class.java).apply { action = RemoteSessionService.ACTION_START_STANDBY }
+                                    )
+                                }
+                                if (childRec != null) {
+                                    RemoteSessionService.activeInstance?.startObservingSelectedChildTelemetry(
+                                        childRec.ownerUid,
+                                        childRec.deviceId
                                     )
                                 }
                                 RemoteSessionService.activeInstance?.initiateRemoteConnection(childId)
@@ -928,6 +963,15 @@ private fun ChildProtectedSetupScreen(
     val hasMic = remember(refreshTick) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
+    val callSyncSupported = remember { CallSyncBridge.isSupported() }
+    val hasCallLog = remember(refreshTick) {
+        callSyncSupported && CallSyncBridge.hasPermission(context)
+    }
+    var callSyncOptedIn by remember(refreshTick) { mutableStateOf(CallSyncBridge.isOptedIn(context)) }
+    val hasPostNotif = remember(refreshTick) {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    }
     val hasMedia = remember(refreshTick) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
@@ -941,7 +985,9 @@ private fun ChildProtectedSetupScreen(
     }
     val notifEnabled = remember(refreshTick) { NotificationSyncService.isEnabled(context) }
     val screenArmed = remote.isScreenMirrorArmed && RemoteScreenShareService.isCaptureReady()
+    var showOptionalSetup by remember { mutableStateOf(false) }
 
+    val isMicCapturingNow = remote.isRemoteAudioOnlyActive || (remote.isRemoteCameraActive && remote.isCameraAudioEnabled)
     val isParentControllingNow =
         remote.phase == RemotePhase.CONNECTED_P2P || remote.phase == RemotePhase.CONNECTED_TURN
 
@@ -1007,6 +1053,42 @@ private fun ChildProtectedSetupScreen(
             }
         }
 
+        if (isMicCapturingNow) {
+            item {
+                Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFEE2E2))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Microphone Capture Live", fontWeight = FontWeight.Bold, color = Color(0xFF991B1B))
+                                Text(
+                                    "Your authorized Parent device is currently listening. Ongoing notification is active.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF7F1D1D)
+                                )
+                            }
+                            OutlinedButton(onClick = {
+                                RemoteSessionService.stopRemoteAudioOnly()
+                                RemoteSessionService.stopRemoteCamera()
+                                context.stopService(Intent(context, RemoteCameraService::class.java))
+                            }) {
+                                Text("Stop")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (remote.errorMessage.isNotBlank()) {
             item {
                 Box(modifier = Modifier.padding(horizontal = 16.dp)) {
@@ -1067,44 +1149,41 @@ private fun ChildProtectedSetupScreen(
             }
         }
 
-        // System Permissions & Screen Share Mode Card
+        // Core 1-Time Child Permissions Setup (Mic, Notifications, Calls, Battery)
         item {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 WhiteGroupCard(isDarkMode = isDarkMode) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Device Permissions & Screen Mode", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                        Text("1-Time Child Setup & Explicit Opt-In", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
 
-                        PermissionCheckLine("1. Camera (Rear & Front)", hasCam) {
-                            onRequestSinglePermission(Manifest.permission.CAMERA)
-                        }
-                        PermissionCheckLine("2. Microphone (One-Way Audio)", hasMic) {
+                        PermissionCheckLine("1. Microphone Permission", hasMic) {
                             onRequestSinglePermission(Manifest.permission.RECORD_AUDIO)
                         }
-                        Text(
-                            "Tip: Choose 'While using the app' (not 'Only this time') so Android remembers Camera & Mic permissions. Screen overlay does not bypass Android 14–16 foreground checks.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        PermissionCheckLine("3. Photos, Videos & Files", hasMedia, onAllow = onRequestMedia)
-                        PermissionCheckLine("4. Battery Exemption (Unrestricted)", hasBattery) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            PermissionCheckLine("2. Ongoing Standby Notifications", hasPostNotif) {
+                                onRequestSinglePermission(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                        PermissionCheckLine("3. Battery Exemption (Unrestricted)", hasBattery) {
                             runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                         }
                         Text(
-                            PermissionPromptPlanner.oemBackgroundChecklistNote(Build.MANUFACTURER),
+                            "Tip: Choose 'While using the app' (not 'Only this time') for Mic so Android remembers it. " +
+                                PermissionPromptPlanner.oemBackgroundChecklistNote(Build.MANUFACTURER),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
                         HorizontalDivider()
-                        Text("Remote Microphone Standby (Owner-Enabled)", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
+                        Text("Background Microphone Standby (Separate Opt-In)", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
                         Text(
                             if (remote.childAudioStandbyActive) {
-                                "Remote Audio Standby armed (captures ZERO audio until authorized Parent taps Listen; persistent notification active)."
+                                "Audio Standby Armed ✓ — A persistent notification stays visible; zero audio is recorded until an authorized Parent taps Listen."
                             } else {
-                                "Arming standby here keeps Android's Microphone foreground service ready for authorized Parent Listen requests without opening mic early."
+                                "Granting Microphone permission does NOT start Audio Standby automatically. Enable Audio Standby below if you want authorized Parent listening available when AirLink is closed (shows an ongoing notification)."
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (remote.childAudioStandbyActive) BrandEmerald else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             if (!remote.childAudioStandbyActive) {
@@ -1113,6 +1192,7 @@ private fun ChildProtectedSetupScreen(
                                         if (!hasMic) {
                                             onRequestSinglePermission(Manifest.permission.RECORD_AUDIO)
                                         } else {
+                                            remotePrefs.edit().putBoolean(RemoteCameraService.PREF_AUDIO_STANDBY_OPTED_IN, true).apply()
                                             ContextCompat.startForegroundService(
                                                 context,
                                                 Intent(context, RemoteCameraService::class.java).apply {
@@ -1127,8 +1207,10 @@ private fun ChildProtectedSetupScreen(
                                 }
                             } else {
                                 OutlinedButton(onClick = {
+                                    remotePrefs.edit().putBoolean(RemoteCameraService.PREF_AUDIO_STANDBY_OPTED_IN, false).apply()
                                     context.stopService(Intent(context, RemoteCameraService::class.java))
                                     RemoteSessionService.activeInstance?.sendDeviceStatusUpdate()
+                                    RemoteSessionService.activeInstance?.syncTelemetryToCloudNow()
                                 }) {
                                     Text("Stop Audio Standby")
                                 }
@@ -1136,33 +1218,22 @@ private fun ChildProtectedSetupScreen(
                         }
 
                         HorizontalDivider()
-                        Text("Screen Sharing Mode", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            if (screenArmed) {
-                                "Continuous Mode B active (1 VirtualDisplay shared safely across parent reconnects). Persistent notification is shown; uses extra battery."
-                            } else {
-                                "Mode A (Standard) asks permission for each session. Enable Continuous Mode B here so authorized parent reconnects reuse 1 VirtualDisplay until stopped or rebooted."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (!screenArmed) {
-                                Button(
-                                    onClick = onArmScreenMirror,
-                                    enabled = childAuth.allowScreenSharing && !childAuth.remoteAccessPaused
-                                ) {
-                                    Text("Enable Continuous Mode")
-                                }
-                            } else {
-                                OutlinedButton(onClick = { RemoteScreenShareService.stopAll(context) }) {
-                                    Text("Stop Continuous Mode")
-                                }
-                            }
+                        Text("Data Sharing Disclosure & Controls", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                        ) {
+                            Text(
+                                "When you opt in below, selected notification details (app, title, message text, timestamp)" +
+                                    (if (callSyncSupported) " and/or recent call entries (caller name, number, type, duration, ring state)" else "") +
+                                    " are synced to your account's Firebase Firestore device record and encrypted WebRTC link so your authorized Parent device can view them even when AirLink is closed. Disabling a toggle below immediately stops syncing and clears stored telemetry.",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(10.dp)
+                            )
                         }
 
                         if (NotificationSyncService.isSupported()) {
-                            PermissionCheckLine("5. Notification Access (OS)", notifEnabled) {
+                            PermissionCheckLine("4. Notification Access (OS)", notifEnabled) {
                                 context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                             }
                             Row(
@@ -1173,7 +1244,7 @@ private fun ChildProtectedSetupScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         "Listener Status: " + when {
-                                            !notifEnabled -> "Revoked / Disabled in Android Settings"
+                                            !notifEnabled -> "Disabled in Android Settings"
                                             listenerBound -> "Connected ✓"
                                             else -> "Disconnected (tap Rebind)"
                                         },
@@ -1197,20 +1268,84 @@ private fun ChildProtectedSetupScreen(
                             }
                             MenuSwitchItem(
                                 icon = Icons.Default.Notifications,
-                                title = "Forward Notifications to Parent",
+                                title = "Forward Notifications to Parent (Opt-In)",
                                 checked = privacyConfig.syncEnabled,
                                 onCheckedChange = { enable ->
                                     privacyPrefs.setSyncEnabled(enable)
                                     privacyConfig = privacyPrefs.load()
                                     RemoteSessionService.activeInstance?.sendDeviceStatusUpdate()
+                                    RemoteSessionService.activeInstance?.syncTelemetryToCloudNow()
+                                }
+                            )
+                            MenuSwitchItem(
+                                icon = Icons.Default.Shield,
+                                title = "Hide Notification Message Body",
+                                checked = privacyConfig.hideSensitiveBody,
+                                onCheckedChange = { hide ->
+                                    privacyPrefs.setHideSensitiveBody(hide)
+                                    privacyConfig = privacyPrefs.load()
                                 }
                             )
                         } else {
                             Text(
-                                "5. Notification Sync: Disabled in Sideload APK due to Play Protect restrictions. Install the Play build on the Child phone for notification sync.",
+                                "Notification Sync: Excluded from the Sideload APK to prevent Play Protect blocks. Install the Play build on the Child phone for Notification Sync.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+
+                        if (callSyncSupported) {
+                            PermissionCheckLine("Phone & Call Logs (Sideload Only)", hasCallLog) {
+                                onRequestSinglePermission("AIRLINK_CALL_SYNC")
+                            }
+                            MenuSwitchItem(
+                                icon = Icons.Default.Call,
+                                title = "Share Calls Data with Parent (Opt-In)",
+                                checked = callSyncOptedIn,
+                                onCheckedChange = { enable ->
+                                    if (enable && !hasCallLog) {
+                                        onRequestSinglePermission("AIRLINK_CALL_SYNC")
+                                    }
+                                    CallSyncBridge.setOptedIn(context, enable)
+                                    callSyncOptedIn = CallSyncBridge.isOptedIn(context)
+                                    RemoteSessionService.activeInstance?.sendDeviceStatusUpdate()
+                                    RemoteSessionService.activeInstance?.syncTelemetryToCloudNow()
+                                }
+                            )
+                        } else {
+                            Text(
+                                "Calls Data (Call Log): Excluded from the Google Play build in compliance with Google Play policy.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        HorizontalDivider()
+                        TextButton(
+                            onClick = { showOptionalSetup = !showOptionalSetup },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (showOptionalSetup) "Hide Optional Tools (Camera / Screen / Files)" else "Optional Tools: Camera, Screen & Files")
+                        }
+                        if (showOptionalSetup) {
+                            PermissionCheckLine("Camera (Rear & Front)", hasCam) {
+                                onRequestSinglePermission(Manifest.permission.CAMERA)
+                            }
+                            PermissionCheckLine("Photos, Videos & Files", hasMedia, onAllow = onRequestMedia)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                if (!screenArmed) {
+                                    OutlinedButton(
+                                        onClick = onArmScreenMirror,
+                                        enabled = childAuth.allowScreenSharing && !childAuth.remoteAccessPaused
+                                    ) {
+                                        Text("Enable Continuous Screen Mode")
+                                    }
+                                } else {
+                                    OutlinedButton(onClick = { RemoteScreenShareService.stopAll(context) }) {
+                                        Text("Stop Continuous Screen Mode")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1342,13 +1477,16 @@ private fun ChildProtectedSetupScreen(
                                 val nextPaused = !childAuth.remoteAccessPaused
                                 childAuthStore.update { it.copy(remoteAccessPaused = nextPaused) }
                                 if (nextPaused) {
+                                    remotePrefs.edit().putBoolean(RemoteCameraService.PREF_AUDIO_STANDBY_OPTED_IN, false).apply()
                                     RemoteScreenShareService.stopAll(context)
                                     context.stopService(Intent(context, RemoteCameraService::class.java))
                                     RemoteSessionService.activeInstance?.disconnectPeerSession()
+                                    RemoteSessionService.activeInstance?.syncTelemetryToCloudNow()
                                 } else {
                                     scope.launch(Dispatchers.IO) {
                                         registryRepo.registerCurrentDevice(RemoteRole.MANAGED, explicitRestore = true)
                                     }
+                                    RemoteSessionService.activeInstance?.syncTelemetryToCloudNow()
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -1496,6 +1634,7 @@ private fun ParentDeviceHomeTab(
                             onClick = {
                                 showDevicePicker = false
                                 ServerState.updateRemote { it.copy(selectedDeviceId = child.deviceId) }
+                                RemoteSessionService.activeInstance?.startObservingSelectedChildTelemetry(child.ownerUid, child.deviceId)
                                 RemoteSessionService.activeInstance?.initiateRemoteConnection(child.deviceId)
                                 onConnectOrOpenTool(0, null)
                             },
@@ -1642,7 +1781,7 @@ private fun ParentDeviceHomeTab(
             }
         }
 
-        // 3 Hero Pastel Cards: Remote Camera, Screen Mirroring, One-Way Audio
+        // 3 Hero Pastel Cards: One-Way Mic, Notifications, Calls Data
         item {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 WhiteGroupCard(isDarkMode = isDarkMode) {
@@ -1653,37 +1792,46 @@ private fun ParentDeviceHomeTab(
                         horizontalArrangement = Arrangement.SpaceEvenly
                     ) {
                         HeroActionButton(
-                            label = "Remote\nCamera",
-                            icon = Icons.Default.Videocam,
-                            bg = Color(0xFFD3F9D8),
-                            tint = Color(0xFF0CA678),
-                            badge = if (remote.isRemoteCameraActive) "LIVE" else null,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            onConnectOrOpenTool(0, null)
-                        }
-                        HeroActionButton(
-                            label = "Screen\nMirroring",
-                            icon = Icons.Default.Cast,
-                            bg = Color(0xFFFFF3BF),
-                            tint = Color(0xFFF08C00),
-                            badge = if (remote.isRemoteScreenActive) "LIVE" else null,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            onConnectOrOpenTool(1, if (isRemoteConnected && !remote.isRemoteScreenActive) "request_screen_view" else null)
-                        }
-                        HeroActionButton(
-                            label = "One-Way\nAudio",
+                            label = "One-Way\nMic",
                             icon = Icons.Default.Mic,
                             bg = Color(0xFFD0EBFF),
                             tint = Color(0xFF1C7ED6),
-                            badge = if (remote.isRemoteAudioOnlyActive) "ON" else null,
+                            badge = when {
+                                remote.isRemoteAudioOnlyActive -> "ON"
+                                remote.childAudioStandbyActive -> "READY"
+                                else -> null
+                            },
                             modifier = Modifier.weight(1f)
                         ) {
                             val op = if (isRemoteConnected) {
                                 if (remote.isRemoteAudioOnlyActive) "stop_audio_view" else "request_audio_view"
                             } else null
                             onConnectOrOpenTool(0, op)
+                        }
+                        HeroActionButton(
+                            label = "Child\nAlerts",
+                            icon = Icons.Default.Notifications,
+                            bg = Color(0xFFD3F9D8),
+                            tint = Color(0xFF0CA678),
+                            badge = if (remote.remoteNotifications.isNotEmpty()) "${remote.remoteNotifications.size}" else null,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            onConnectOrOpenTool(1, null)
+                        }
+                        HeroActionButton(
+                            label = "Calls\nData",
+                            icon = Icons.Default.Call,
+                            bg = Color(0xFFFFF3BF),
+                            tint = Color(0xFFF08C00),
+                            badge = when {
+                                remote.childCallState.state == "RINGING" -> "RING"
+                                remote.childCallState.state == "IN_CALL" -> "CALL"
+                                remote.remoteCalls.isNotEmpty() -> "${remote.remoteCalls.size}"
+                                else -> null
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            onConnectOrOpenTool(2, if (isRemoteConnected) "request_calls_log" else null)
                         }
                     }
                 }
@@ -1730,23 +1878,31 @@ private fun ParentDeviceHomeTab(
             }
         }
 
-        // Section 1: Files & Media Management
+        // Section 1: Secondary Remote Tools (On Hold / Optional)
         item {
-            SectionMenuBlock(title = "Child Files & Media", isDarkMode = isDarkMode) {
+            SectionMenuBlock(title = "Other Remote Tools", isDarkMode = isDarkMode) {
+                MenuRowItem(Icons.Default.Videocam, "Remote Camera") {
+                    onConnectOrOpenTool(3, null)
+                }
+                RowDivider()
+                MenuRowItem(Icons.Default.Cast, "Screen Mirroring (On Hold)") {
+                    onConnectOrOpenTool(4, null)
+                }
+                RowDivider()
                 MenuRowItem(Icons.Default.Upload, "Send Files to Child Phone") {
                     if (isRemoteConnected) {
                         onPickFilesToSend { uris -> uris.forEach { RemoteSessionService.activeInstance?.uploadUriRemotely(it) } }
                     } else {
-                        onConnectOrOpenTool(2, null)
+                        onConnectOrOpenTool(5, null)
                     }
                 }
                 RowDivider()
                 MenuRowItem(Icons.Default.Folder, "Browse Child Files & Photos") {
-                    if (isRemoteConnected) onConnectOrOpenTool(2, null) else onGoToFilesTab()
+                    if (isRemoteConnected) onConnectOrOpenTool(5, null) else onGoToFilesTab()
                 }
                 RowDivider()
                 MenuRowItem(Icons.Default.Apps, "Child Installed Apps & Clipboard") {
-                    onConnectOrOpenTool(3, null)
+                    onConnectOrOpenTool(6, null)
                 }
             }
         }
@@ -1757,8 +1913,15 @@ private fun ParentDeviceHomeTab(
                 MenuRowItem(
                     icon = Icons.Default.Notifications,
                     title = "Child Notification Sync",
-                    trailingText = if (isRemoteConnected) "${remote.remoteNotifications.size}" else "Connect",
-                    onClick = { if (isRemoteConnected) onConnectOrOpenTool(4, null) else onOpenNotifications() }
+                    trailingText = "${remote.remoteNotifications.size}",
+                    onClick = { onConnectOrOpenTool(1, null) }
+                )
+                RowDivider()
+                MenuRowItem(
+                    icon = Icons.Default.Call,
+                    title = "Child Calls Data",
+                    trailingText = "${remote.remoteCalls.size}",
+                    onClick = { onConnectOrOpenTool(2, if (isRemoteConnected) "request_calls_log" else null) }
                 )
                 RowDivider()
                 MenuRowItem(Icons.Default.BatteryChargingFull, "Connection Reliability", onClick = onOpenReliability)
@@ -2554,6 +2717,8 @@ private fun PermissionsDialog(
     val uiState by ServerState.state.collectAsState()
     val hasCam = remember(refreshTick) { ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED }
     val hasMic = remember(refreshTick) { ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED }
+    val callSyncSupported = remember { CallSyncBridge.isSupported() }
+    val hasCallLog = remember(refreshTick) { callSyncSupported && CallSyncBridge.hasPermission(context) }
     val hasMedia = remember(refreshTick) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
@@ -2569,24 +2734,29 @@ private fun PermissionsDialog(
         title = { Text("Required Permissions") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                PermissionCheckLine("Camera (Rear & Front)", hasCam) {
-                    onRequestSinglePermission(Manifest.permission.CAMERA)
-                }
                 PermissionCheckLine("Microphone (One-Way Audio)", hasMic) {
                     onRequestSinglePermission(Manifest.permission.RECORD_AUDIO)
                 }
+                if (callSyncSupported) {
+                    PermissionCheckLine("Phone & Call Logs (Sideload Only)", hasCallLog) {
+                        onRequestSinglePermission("AIRLINK_CALL_SYNC")
+                    }
+                }
                 Text(
-                    "Note: Choose 'While using the app' (not 'Only this time'). Camera & Mic require AirLink foreground or armed Audio Standby on Android 14–16.",
+                    "Note: Choose 'While using the app' (not 'Only this time') for Mic so Android remembers it permanently.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                PermissionCheckLine("Continuous Screen Sharing", screenArmed, "Enable Mode B", onArmScreenMirror)
-                PermissionCheckLine("Photos & Media", hasMedia, onAllow = onRequestMedia)
                 if (NotificationSyncService.isSupported()) {
                     PermissionCheckLine("Notification Sync", notifEnabled) {
                         context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                     }
                 }
+                PermissionCheckLine("Camera (Optional)", hasCam) {
+                    onRequestSinglePermission(Manifest.permission.CAMERA)
+                }
+                PermissionCheckLine("Continuous Screen Sharing (Optional)", screenArmed, "Enable Mode B", onArmScreenMirror)
+                PermissionCheckLine("Photos & Media (Optional)", hasMedia, onAllow = onRequestMedia)
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
@@ -2766,8 +2936,9 @@ private fun AdvancedServerDialog(
 @Composable
 private fun NotificationsViewerDialog(isConnectedRemote: Boolean, onDismiss: () -> Unit) {
     val uiState by ServerState.state.collectAsState()
-    val list = if (isConnectedRemote) uiState.remote.remoteNotifications else uiState.notifications
-    val supported = if (isConnectedRemote) {
+    val useRemoteList = isConnectedRemote || uiState.remote.role == RemoteRole.CONTROLLER
+    val list = if (useRemoteList) uiState.remote.remoteNotifications else uiState.notifications
+    val supported = if (useRemoteList) {
         uiState.remote.childNotificationSyncSupported ?: true
     } else {
         NotificationSyncService.isSupported()

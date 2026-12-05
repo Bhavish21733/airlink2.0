@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.media.projection.MediaProjection
 import android.net.ConnectivityManager
 import android.net.Network
@@ -35,11 +36,14 @@ import com.airlink.transfer.data.MediaStorageHelper
 import com.airlink.transfer.data.NotificationOutbox
 import com.airlink.transfer.data.NotificationPrivacyFilter
 import com.airlink.transfer.data.NotificationPrivacyPrefs
+import com.airlink.transfer.data.PersistentTelemetryStore
 import com.airlink.transfer.model.ServerState
 import com.airlink.transfer.model.SyncedNotification
 import com.airlink.transfer.remote.auth.FirebaseAuthRepository
 import com.airlink.transfer.remote.firestore.DeviceRegistryRepository
 import com.airlink.transfer.remote.model.AssistGuidance
+import com.airlink.transfer.remote.model.CallLogCodec
+import com.airlink.transfer.remote.model.ChildCallState
 import com.airlink.transfer.remote.model.DeviceReachabilityState
 import com.airlink.transfer.remote.model.DeviceReachabilityTracker
 import com.airlink.transfer.remote.model.IceConfigBundle
@@ -50,6 +54,8 @@ import com.airlink.transfer.remote.model.RemoteDeviceSelector
 import com.airlink.transfer.remote.model.RemotePhase
 import com.airlink.transfer.remote.model.RemoteRole
 import com.airlink.transfer.remote.model.ScreenCaptureMode
+import com.airlink.transfer.remote.model.SyncedCallRecord
+import com.google.firebase.firestore.ListenerRegistration
 import com.airlink.transfer.remote.rtc.CameraTorchHelper
 import com.airlink.transfer.remote.rtc.RemoteAudioRouter
 import com.airlink.transfer.remote.rtc.RemoteProtocol
@@ -101,6 +107,9 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     private var notifListenerJob: Job? = null
     private var connectionTimeoutJob: Job? = null
     private var iceRestartJob: Job? = null
+    private var telemetryListenerReg: ListenerRegistration? = null
+    private var observedTelemetryDeviceKey: String = ""
+    private var callLogObserver: ContentObserver? = null
 
     private var currentIceConfig: IceConfigBundle? = null
     private var currentRole: RemoteRole = RemoteRole.MANAGED
@@ -158,6 +167,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         remoteEglContext = WebRtcEglProvider.eglContext
         observeLiveNotifications()
         registerNetworkRecovery()
+        registerCallLogObserver()
     }
 
     private fun registerNetworkRecovery() {
@@ -194,8 +204,10 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE)
                     .edit()
                     .putBoolean("standby_opted_in", false)
+                    .putBoolean(RemoteCameraService.PREF_AUDIO_STANDBY_OPTED_IN, false)
                     .apply()
                 schedulePeriodicWakeSync(false)
+                stopService(Intent(applicationContext, RemoteCameraService::class.java))
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -243,7 +255,11 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                         apiBaseUrl = savedApi
                     )
                 }
+                if (savedRole == RemoteRole.MANAGED) {
+                    ensureChildAudioStandbyAndTelemetrySync(remotePrefs)
+                }
                 startSignaling(savedWss, currentRole)
+                return START_STICKY
             }
         }
         return START_NOT_STICKY
@@ -694,12 +710,173 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     }
 
     private fun flushPendingNotifications() {
+        val paused = childAuthStore.load().remoteAccessPaused
+        val privacyCfg = privacyPrefs.load()
+        if (paused || !privacyCfg.syncEnabled) {
+            notificationOutbox.clear()
+            return
+        }
         val pending = notificationOutbox.drainAll()
-        if (pending.isEmpty()) return
         for (i in pending.indices) {
             if (!sendNotificationPacket(pending[i])) {
                 notificationOutbox.requeueFront(pending.subList(i, pending.size))
-                break
+                return
+            }
+        }
+        val cached = PersistentTelemetryStore.loadNotifications(applicationContext)
+        for (n in cached.take(25).asReversed()) {
+            sendNotificationPacket(n)
+        }
+    }
+
+    private fun registerCallLogObserver() {
+        if (callLogObserver != null) return
+        if (!CallSyncBridge.isSupported() || !CallSyncBridge.hasPermission(applicationContext)) return
+        callLogObserver = CallSyncBridge.registerCallLogObserver(applicationContext) {
+            if (ServerState.state.value.remote.role != RemoteRole.MANAGED) return@registerCallLogObserver
+            scope.launch(Dispatchers.IO) {
+                if (childAuthStore.load().remoteAccessPaused || !CallSyncBridge.isOptedIn(applicationContext)) {
+                    return@launch
+                }
+                val calls = CallSyncBridge.readAndCacheRecentCalls(applicationContext)
+                val callState = PersistentTelemetryStore.loadCallState(applicationContext)
+                pushCallsSnapshotToPeer(calls, callState)
+                registryRepo.syncChildTelemetryToCloud(
+                    calls = calls,
+                    callState = callState,
+                    callLogSupported = true,
+                    callLogGranted = true,
+                    callSyncEnabled = true
+                )
+            }
+        }
+    }
+
+    private fun ensureChildAudioStandbyAndTelemetrySync(remotePrefs: android.content.SharedPreferences) {
+        val childAuth = childAuthStore.load()
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            applicationContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        // Separate permission vs consent: only restore Audio Standby if the owner explicitly opted in previously.
+        val audioOptedIn = remotePrefs.getBoolean(RemoteCameraService.PREF_AUDIO_STANDBY_OPTED_IN, false)
+        if (audioOptedIn && hasMicPerm && childAuth.allowOneWayMic && !childAuth.remoteAccessPaused && !RemoteCameraService.isRunning) {
+            runCatching {
+                ContextCompat.startForegroundService(
+                    applicationContext,
+                    Intent(applicationContext, RemoteCameraService::class.java).apply {
+                        action = RemoteCameraService.ACTION_START_AUDIO_STANDBY
+                    }
+                )
+            }
+        }
+        registerCallLogObserver()
+        syncTelemetryToCloudNow()
+    }
+
+    fun syncTelemetryToCloudNow() {
+        if (ServerState.state.value.remote.role != RemoteRole.MANAGED) return
+        scope.launch(Dispatchers.IO) {
+            val childAuth = childAuthStore.load()
+            val paused = childAuth.remoteAccessPaused
+            val privacyCfg = privacyPrefs.load()
+            val notifActive = !paused &&
+                NotificationSyncService.isSupported() &&
+                NotificationSyncService.isEnabled(applicationContext) &&
+                privacyCfg.syncEnabled
+            val notifs = if (notifActive) {
+                PersistentTelemetryStore.loadNotifications(applicationContext)
+            } else {
+                emptyList()
+            }
+
+            val callSupported = CallSyncBridge.isSupported()
+            val callGranted = callSupported && CallSyncBridge.hasPermission(applicationContext)
+            val callActive = !paused && callSupported && callGranted && CallSyncBridge.isOptedIn(applicationContext)
+            val calls = if (callActive) {
+                CallSyncBridge.readAndCacheRecentCalls(applicationContext)
+            } else {
+                emptyList()
+            }
+            val callState = if (callActive) {
+                PersistentTelemetryStore.loadCallState(applicationContext)
+            } else {
+                ChildCallState()
+            }
+
+            registryRepo.syncChildTelemetryToCloud(
+                notifications = notifs,
+                calls = calls,
+                callState = callState,
+                notificationSyncSupported = NotificationSyncService.isSupported(),
+                notificationSyncEnabled = notifActive,
+                notificationListenerConnected = NotificationSyncService.listenerConnected.value,
+                callLogSupported = callSupported,
+                callLogGranted = callGranted,
+                callSyncEnabled = callActive,
+                audioStandbyActive = RemoteCameraService.isAudioStandbyActive
+            )
+        }
+    }
+
+    fun pushCallsSnapshotToPeer(
+        calls: List<SyncedCallRecord>? = null,
+        callState: ChildCallState? = null
+    ) {
+        if (ServerState.state.value.remote.role != RemoteRole.MANAGED) return
+        val paused = childAuthStore.load().remoteAccessPaused
+        val callSupported = CallSyncBridge.isSupported()
+        val callGranted = callSupported && CallSyncBridge.hasPermission(applicationContext)
+        val callActive = !paused && callSupported && callGranted && CallSyncBridge.isOptedIn(applicationContext)
+        val resolvedCalls = if (callActive) {
+            calls ?: CallSyncBridge.readAndCacheRecentCalls(applicationContext)
+        } else {
+            emptyList()
+        }
+        val resolvedState = if (callActive) {
+            callState ?: PersistentTelemetryStore.loadCallState(applicationContext)
+        } else {
+            ChildCallState()
+        }
+        val payload = PersistentTelemetryStore.buildCallsSnapshotJson(
+            calls = resolvedCalls,
+            callState = resolvedState,
+            callLogSupported = callSupported,
+            callLogGranted = callGranted
+        )
+        sendControlJson(payload)
+    }
+
+    fun startObservingSelectedChildTelemetry(ownerUid: String, childDeviceId: String) {
+        if (ServerState.state.value.remote.role != RemoteRole.CONTROLLER) return
+        val key = "$ownerUid/$childDeviceId"
+        if (key == observedTelemetryDeviceKey && telemetryListenerReg != null) return
+        telemetryListenerReg?.remove()
+        telemetryListenerReg = null
+        observedTelemetryDeviceKey = key
+        telemetryListenerReg = registryRepo.observeChildTelemetry(ownerUid, childDeviceId) { telemetry ->
+            ServerState.updateRemote { current ->
+                current.copy(
+                    remoteNotifications = if (telemetry.notificationSyncEnabled) {
+                        NotificationOutbox.mergeBatch(current.remoteNotifications, telemetry.notifications)
+                    } else {
+                        emptyList()
+                    },
+                    remoteCalls = if (telemetry.callSyncEnabled) {
+                        CallLogCodec.mergeCalls(current.remoteCalls, telemetry.calls)
+                    } else {
+                        emptyList()
+                    },
+                    childCallState = if (telemetry.callSyncEnabled) telemetry.callState else ChildCallState(),
+                    childNotificationSyncSupported = telemetry.notificationSyncSupported
+                        ?: current.childNotificationSyncSupported,
+                    childNotificationSyncEnabled = telemetry.notificationSyncEnabled,
+                    childNotificationListenerConnected = telemetry.notificationListenerConnected,
+                    childCallLogSyncSupported = telemetry.callLogSupported ?: current.childCallLogSyncSupported,
+                    childCallLogGranted = telemetry.callLogGranted,
+                    childCallSyncEnabled = telemetry.callSyncEnabled,
+                    childAudioStandbyActive = telemetry.audioStandbyActive || current.childAudioStandbyActive
+                )
             }
         }
     }
@@ -712,14 +889,18 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         val freeBytes = StatFs(Environment.getDataDirectory().path).availableBytes
         val privacyCfg = privacyPrefs.load()
         val osEnabled = NotificationSyncService.isEnabled(applicationContext)
+        val paused = childAuthStore.load().remoteAccessPaused
         sendControlJson(JSONObject().apply {
             put("op", "device_status")
             put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
             put("battery", battery)
             put("freeBytes", freeBytes)
             put("notificationSyncSupported", NotificationSyncService.isSupported())
-            put("notificationSyncEnabled", NotificationSyncService.isSupported() && osEnabled && privacyCfg.syncEnabled)
+            put("notificationSyncEnabled", !paused && NotificationSyncService.isSupported() && osEnabled && privacyCfg.syncEnabled)
             put("notificationListenerConnected", NotificationSyncService.listenerConnected.value)
+            put("callLogSupported", CallSyncBridge.isSupported())
+            put("callLogGranted", CallSyncBridge.isSupported() && CallSyncBridge.hasPermission(applicationContext))
+            put("callSyncEnabled", !paused && CallSyncBridge.isSupported() && CallSyncBridge.hasPermission(applicationContext) && CallSyncBridge.isOptedIn(applicationContext))
             put("audioStandbyActive", RemoteCameraService.isAudioStandbyActive)
             put("screenMirrorArmed", RemoteScreenShareService.isCaptureReady())
         })
@@ -733,6 +914,12 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     fun setRemoteAudioMuted(muted: Boolean) {
         rtcManager?.setRemoteAudioMuted(muted)
         ServerState.updateRemote { it.copy(isRemoteAudioMuted = muted) }
+    }
+
+    fun setRemoteAudioGain(gain: Float) {
+        val clamped = gain.coerceIn(0.5f, 4.0f)
+        rtcManager?.setRemoteAudioGain(clamped)
+        ServerState.updateRemote { it.copy(remoteAudioGain = clamped) }
     }
 
     private fun checkBatteryOptimizationIgnored(): Boolean {
@@ -1302,7 +1489,13 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
     override fun onDataChannelsReady() {
         sendDeviceStatusUpdate()
         flushPendingNotifications()
+        if (ServerState.state.value.remote.role == RemoteRole.MANAGED) {
+            scope.launch(Dispatchers.IO) {
+                pushCallsSnapshotToPeer()
+            }
+        }
         if (isInitiatorRole || ServerState.state.value.remote.role == RemoteRole.CONTROLLER) {
+            sendControlCommand("request_calls_log")
             sendControlCommand("list_files", mapOf("category" to "airlink"))
         }
     }
@@ -1326,6 +1519,15 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                             "notificationListenerConnected",
                             it.childNotificationListenerConnected
                         ),
+                        childCallLogGranted = if (json.has("callLogGranted")) {
+                            json.optBoolean("callLogGranted", false)
+                        } else it.childCallLogGranted,
+                        childCallLogSyncSupported = if (json.has("callLogSupported")) {
+                            json.optBoolean("callLogSupported", false)
+                        } else it.childCallLogSyncSupported,
+                        childCallSyncEnabled = if (json.has("callSyncEnabled")) {
+                            json.optBoolean("callSyncEnabled", false)
+                        } else it.childCallSyncEnabled,
                         childAudioStandbyActive = json.optBoolean(
                             "audioStandbyActive",
                             it.childAudioStandbyActive
@@ -1711,7 +1913,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 ServerState.updateRemote { it.copy(assistGuidance = null) }
             }
 
-            // Notifications
+            // Notifications & Calls
             "notification" -> {
                 val notif = SyncedNotification(
                     app = json.optString("app"),
@@ -1723,6 +1925,22 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                 )
                 ServerState.updateRemote {
                     it.copy(remoteNotifications = NotificationOutbox.mergeIncoming(it.remoteNotifications, notif))
+                }
+            }
+            "request_calls_log" -> {
+                scope.launch(Dispatchers.IO) {
+                    pushCallsSnapshotToPeer()
+                }
+            }
+            "calls_snapshot" -> {
+                val parsed = PersistentTelemetryStore.parseCallsSnapshot(json)
+                ServerState.updateRemote {
+                    it.copy(
+                        remoteCalls = CallLogCodec.mergeCalls(it.remoteCalls, parsed.calls),
+                        childCallState = parsed.callState,
+                        childCallLogSyncSupported = parsed.callLogSupported ?: it.childCallLogSyncSupported,
+                        childCallLogGranted = parsed.callLogGranted
+                    )
                 }
             }
         }
@@ -1751,8 +1969,17 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         if (track != null) {
             val state = ServerState.state.value.remote
             val chosen = audioRouter?.applyRoute(state.audioOutputRoute)?.wireValue ?: state.audioOutputRoute
+            rtcManager?.setRemoteAudioGain(state.remoteAudioGain)
             rtcManager?.setRemoteAudioMuted(state.isRemoteAudioMuted)
             ServerState.updateRemote { it.copy(audioOutputRoute = chosen) }
+            // Re-apply route shortly after WebRTC audio track starts playback so OS doesn't revert to earpiece.
+            scope.launch {
+                delay(300L)
+                val latest = ServerState.state.value.remote
+                audioRouter?.applyRoute(latest.audioOutputRoute)
+                rtcManager?.setRemoteAudioGain(latest.remoteAudioGain)
+                rtcManager?.setRemoteAudioMuted(latest.isRemoteAudioMuted)
+            }
         } else {
             audioRouter?.release()
         }
@@ -1780,15 +2007,25 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
         activeInstance = null
         networkCallback?.let { cb -> runCatching { connectivityManager?.unregisterNetworkCallback(cb) } }
         networkCallback = null
+        callLogObserver?.let { obs -> runCatching { contentResolver.unregisterContentObserver(obs) } }
+        callLogObserver = null
+        telemetryListenerReg?.remove()
+        telemetryListenerReg = null
+        observedTelemetryDeviceKey = ""
         connectionTimeoutJob?.cancel()
         iceRestartJob?.cancel()
         notifJob?.cancel()
         notifListenerJob?.cancel()
         audioRouter?.release()
-        // Keep owner-enabled Mode B (CONTINUOUS) capture independent of temporary signaling restarts;
-        // explicit Stop / Revoke / Sign Out / TaskRemoval / system onStop still tear down Mode B.
+        // Keep owner-enabled Mode B (CONTINUOUS) capture and Audio Standby independent of temporary restarts;
+        // explicit Stop / Revoke / Sign Out still tear them down cleanly.
         RemoteScreenShareService.stopIfStandardMode(applicationContext)
-        stopService(Intent(applicationContext, RemoteCameraService::class.java))
+        val keepAudioStandby = RemoteCameraService.isAudioStandbyActive &&
+            getSharedPreferences("airlink_remote_prefs", Context.MODE_PRIVATE).getBoolean("standby_opted_in", false) &&
+            !childAuthStore.load().remoteAccessPaused
+        if (!keepAudioStandby) {
+            stopService(Intent(applicationContext, RemoteCameraService::class.java))
+        }
         signalingClient?.disconnect()
         fileCoordinator?.closeAll()
         rtcManager?.release()
