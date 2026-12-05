@@ -377,15 +377,18 @@ class DeviceRegistryRepository(
                     }
                 }
             }
-            val grantsSnap = db.collection("pairingGrants")
-                .whereEqualTo("managedDeviceId", localId)
-                .whereEqualTo("active", true)
-                .get()
-                .awaitResult()
-            for (doc in grantsSnap.documents) {
-                val cid = doc.getString("controllerDeviceId")?.trim().orEmpty()
-                if (cid.isNotBlank() && cid !in revoked) {
-                    authorized.add(cid)
+            runCatching {
+                val grantsSnap = db.collection("pairingGrants")
+                    .whereEqualTo("ownerUid", uid)
+                    .whereEqualTo("managedDeviceId", localId)
+                    .whereEqualTo("active", true)
+                    .get()
+                    .awaitResult()
+                for (doc in grantsSnap.documents) {
+                    val cid = doc.getString("controllerDeviceId")?.trim().orEmpty()
+                    if (cid.isNotBlank() && cid !in revoked) {
+                        authorized.add(cid)
+                    }
                 }
             }
             authorized.toList() to revoked

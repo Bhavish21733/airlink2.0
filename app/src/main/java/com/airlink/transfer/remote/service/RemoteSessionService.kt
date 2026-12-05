@@ -306,6 +306,13 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
             return
         }
 
+        if (signalingClient?.isConnectedOrConnecting(wssUrl, role) == true &&
+            ServerState.state.value.remote.signalingConnected
+        ) {
+            signalingClient?.requestOnlinePeers()
+            return
+        }
+
         ServerState.updateRemote {
             it.copy(
                 isStandbyActive = true,
@@ -348,6 +355,20 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
 
     private fun acceptAuthorizedSession(fromId: String, fromClient: String, incomingSessionId: String) {
         val now = System.currentTimeMillis()
+        val alreadyActiveForSameSession = targetPeerId == fromId &&
+            incomingSessionId.isNotBlank() &&
+            activeSignalingSessionId == incomingSessionId &&
+            (ServerState.state.value.remote.phase == RemotePhase.NEGOTIATING_WEBRTC ||
+                ServerState.state.value.remote.phase == RemotePhase.CONNECTED_P2P ||
+                ServerState.state.value.remote.phase == RemotePhase.CONNECTED_TURN)
+        if (alreadyActiveForSameSession) {
+            signalingClient?.sendJson(JSONObject().apply {
+                put("type", "session-accept")
+                put("toDeviceId", fromId)
+                put("sessionId", incomingSessionId)
+            })
+            return
+        }
         targetPeerId = fromId
         activeSignalingSessionId = incomingSessionId
         isInitiatorRole = false
@@ -449,7 +470,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
 
         startSessionTimeoutWatchdog()
         val apiBase = ServerState.state.value.remote.apiBaseUrl.ifBlank { BuildConfig.REMOTE_API_BASE_URL }
-        if (apiBase.isNotBlank()) {
+        if (waking && apiBase.isNotBlank()) {
             scope.launch(Dispatchers.IO) {
                 registryRepo.sendBestEffortWake(apiBase, peerDeviceId)
             }
@@ -1161,6 +1182,7 @@ class RemoteSessionService : Service(), SignalingClient.Listener, WebRtcPeerMana
                         phase = RemotePhase.NEGOTIATING_WEBRTC,
                         selectedReachabilityState = DeviceReachabilityState.CONNECTING,
                         connectionStageDetail = "Session accepted — exchanging WebRTC SDP & ICE candidates...",
+                        statusMessage = "Connecting to child (WebRTC)...",
                         errorMessage = ""
                     )
                 }

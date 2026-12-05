@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -366,22 +367,55 @@ private fun ControllerMicPanel(isLocalMode: Boolean) {
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     val currentRoute = remote.audioOutputRoute
+                    val compactPad = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
                     OutlinedButton(
                         onClick = { RemoteSessionService.activeInstance?.setAudioOutputRoute("speaker") },
+                        contentPadding = compactPad,
                         modifier = Modifier.weight(1f)
-                    ) { Text(if (currentRoute == "speaker") "Speaker ✓" else "Speaker", style = MaterialTheme.typography.labelSmall) }
+                    ) {
+                        Text(
+                            if (currentRoute == "speaker") "Speaker ✓" else "Speaker",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     OutlinedButton(
                         onClick = { RemoteSessionService.activeInstance?.setAudioOutputRoute("earpiece") },
+                        contentPadding = compactPad,
                         modifier = Modifier.weight(1f)
-                    ) { Text(if (currentRoute == "earpiece") "Earpiece ✓" else "Earpiece", style = MaterialTheme.typography.labelSmall) }
+                    ) {
+                        Text(
+                            if (currentRoute == "earpiece") "Earpiece ✓" else "Earpiece",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     OutlinedButton(
                         onClick = { RemoteSessionService.activeInstance?.setAudioOutputRoute("bluetooth") },
+                        contentPadding = compactPad,
                         modifier = Modifier.weight(1f)
-                    ) { Text(if (currentRoute == "bluetooth") "Headset ✓" else "Headset", style = MaterialTheme.typography.labelSmall) }
+                    ) {
+                        Text(
+                            if (currentRoute == "bluetooth") "Headset ✓" else "Headset",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     OutlinedButton(
                         onClick = { RemoteSessionService.activeInstance?.setRemoteAudioMuted(!remote.isRemoteAudioMuted) },
+                        contentPadding = compactPad,
                         modifier = Modifier.weight(1f)
-                    ) { Text(if (remote.isRemoteAudioMuted) "Unmute" else "Mute", style = MaterialTheme.typography.labelSmall) }
+                    ) {
+                        Text(
+                            if (remote.isRemoteAudioMuted) "Unmute" else "Mute",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
 
                 Text("Voice Boost (Loudness)", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
@@ -389,14 +423,18 @@ private fun ControllerMicPanel(isLocalMode: Boolean) {
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val boostPad = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                     listOf(1.0f to "1x Normal", 2.0f to "2x Clear", 3.0f to "3x Boost").forEach { (gain, label) ->
                         OutlinedButton(
                             onClick = { RemoteSessionService.activeInstance?.setRemoteAudioGain(gain) },
+                            contentPadding = boostPad,
                             modifier = Modifier.weight(1f)
                         ) {
                             Text(
                                 if (remote.remoteAudioGain == gain) "$label ✓" else label,
-                                style = MaterialTheme.typography.labelSmall
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }

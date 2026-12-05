@@ -116,6 +116,11 @@ class SignalingClient(
         }
     }
 
+    fun isConnectedOrConnecting(wssUrl: String, role: RemoteRole): Boolean {
+        return desiredConnected && webSocket != null &&
+            activeWssUrl == wssUrl.trim() && activeRole == role
+    }
+
     fun requestOnlinePeers() {
         sendJson(JSONObject().apply { put("type", "list-online-peers") })
     }

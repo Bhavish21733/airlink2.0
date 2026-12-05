@@ -82,6 +82,13 @@ class AirLinkMessagingService : FirebaseMessagingService() {
             return
         }
 
+        if (RemoteSessionService.activeInstance != null &&
+            ServerState.state.value.remote.signalingConnected
+        ) {
+            auditStore.record("fcm_wake_already_online", "Ignored redundant REMOTE_WAKE from $fromDevice while signaling is already connected.")
+            return
+        }
+
         auditStore.record("fcm_wake", "Received high-priority wake push from $fromDevice")
 
         try {
